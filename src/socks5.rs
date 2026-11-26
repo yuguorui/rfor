@@ -192,6 +192,9 @@ async fn handle_udp_response(inbound: &UdpSocket, outbound: &dyn ProxyDgram) -> 
     let mut buf = vec![0u8; 0x10000];
     loop {
         let (size, remote_addr) = outbound.recv_from(&mut buf).await?;
+        if size == 0 {
+            return Ok(());
+        }
 
         // 1. prepare the response header
         let mut data = match remote_addr {

@@ -45,11 +45,40 @@ pub(super) fn canonical_ipv6(ip: IpAddr) -> Ipv6Addr {
     }
 }
 
-/// A connected UDP reply socket receives `ECONNREFUSED` when the client closes
-/// its local UDP port and answers a trailing reply with ICMP Port Unreachable.
-/// Treat that as a normal session close rather than an error.
+/// Treat `ECONNREFUSED` on a connected UDP reply socket as normal peer close.
 pub(super) fn is_udp_peer_closed(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::ConnectionRefused
+}
+
+/// Read from a connected UDP socket, treating a persistent zero-byte read
+/// (`SS_DEFUNCT` / `SBS_CANTRCVMORE` / `SHUT_RD` sticky EOF) as `Ok(0)` while
+/// clearing readiness and continuing on a single empty datagram.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "openbsd")), allow(dead_code))]
+pub(super) async fn recv_udp_connected(
+    sock: &tokio::net::UdpSocket,
+    buf: &mut [u8],
+) -> std::io::Result<usize> {
+    loop {
+        let ready = sock
+            .ready(tokio::io::Interest::READABLE | tokio::io::Interest::ERROR)
+            .await?;
+        match sock.try_recv(buf) {
+            Ok(0) => {
+                if ready.is_read_closed() {
+                    return Ok(0);
+                }
+                match sock.try_recv(buf) {
+                    Ok(0) => return Ok(0),
+                    Ok(next_size) => return Ok(next_size),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(size) => return Ok(size),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Choose the UDP idle timeout, applying the shorter DNS timeout only when the
@@ -186,9 +215,14 @@ impl UdpSessionTable {
         }
 
         if max_sessions > 0 && self.sessions.len() >= max_sessions {
+            let label = if self.track_stats {
+                "udp relay"
+            } else {
+                "udp bypass"
+            };
             warn!(
-                "udp relay: max sessions limit ({}) reached, dropping new session {:?} <-> {:?}",
-                max_sessions, source_sockaddr, target_sockaddr
+                "{}: max sessions limit ({}) reached, dropping new session {:?} <-> {:?}",
+                label, max_sessions, source_sockaddr, target_sockaddr
             );
             return None;
         }
@@ -317,8 +351,9 @@ pub(super) fn dispatch_bypass_udp_session(
     source_sockaddr: SocketAddr,
     target_sockaddr: SocketAddr,
     prefilled_data: bytes::Bytes,
+    max_sessions: usize,
 ) -> Option<NewUdpSession> {
-    BYPASS_UDP_SESSIONS.dispatch(source_sockaddr, target_sockaddr, prefilled_data, 0)
+    BYPASS_UDP_SESSIONS.dispatch(source_sockaddr, target_sockaddr, prefilled_data, max_sessions)
 }
 
 async fn sniff_host_with_quic_aggregation(
@@ -383,7 +418,10 @@ async fn sniff_host_with_quic_aggregation(
         }
 
         tokio::select! {
-            Some(packet) = packet_rx.recv() => {
+            maybe_packet = packet_rx.recv() => {
+                let Some(packet) = maybe_packet else {
+                    break;
+                };
                 buffered_packets.push(packet.clone());
 
                 match aggregator.process_packet(&packet) {
@@ -674,14 +712,23 @@ mod tests {
             .unwrap_or_else(|e| e.into_inner());
         let b_src: SocketAddr = "127.0.0.1:65300".parse().unwrap();
         let b_dst: SocketAddr = "127.0.0.1:65301".parse().unwrap();
+        let b2_src: SocketAddr = "127.0.0.1:65304".parse().unwrap();
+        let b2_dst: SocketAddr = "127.0.0.1:65305".parse().unwrap();
         let i_src: SocketAddr = "127.0.0.1:65302".parse().unwrap();
         let i_dst: SocketAddr = "127.0.0.1:65303".parse().unwrap();
 
-        let b_session = dispatch_bypass_udp_session(b_src, b_dst, bytes::Bytes::from_static(b"b"))
+        let b_session = dispatch_bypass_udp_session(b_src, b_dst, bytes::Bytes::from_static(b"b"), 1)
             .expect("bypass session should be created");
         assert!(BYPASS_UDP_SESSIONS
             .sessions
             .contains_key(&UdpSessionKey::new(b_src, b_dst)));
+
+        // Bypass cap prevents unbounded task accumulation when max_sessions == 1.
+        assert!(
+            dispatch_bypass_udp_session(b2_src, b2_dst, bytes::Bytes::from_static(b"b2"), 1)
+                .is_none(),
+            "second bypass session exceeded max_sessions == 1"
+        );
 
         // Intercepted session pool with max_sessions == 1 must still succeed.
         let i_session = dispatch_udp_session(i_src, i_dst, bytes::Bytes::from_static(b"i"), 1)
@@ -692,6 +739,67 @@ mod tests {
         assert!(!BYPASS_UDP_SESSIONS
             .sessions
             .contains_key(&UdpSessionKey::new(b_src, b_dst)));
+
+        let b2_session =
+            dispatch_bypass_udp_session(b2_src, b2_dst, bytes::Bytes::from_static(b"b2"), 1)
+                .expect("bypass session should succeed after previous lease drops");
+        drop(b2_session.lease);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_udp_connected_returns_eof_after_shutdown_read() {
+        use std::os::fd::AsRawFd;
+
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(peer.local_addr().unwrap()).await.unwrap();
+
+        let ret = unsafe { nix::libc::shutdown(sock.as_raw_fd(), nix::libc::SHUT_RD) };
+        assert_eq!(
+            ret,
+            0,
+            "shutdown(SHUT_RD) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let mut buf = [0u8; 64];
+        let size = tokio::time::timeout(
+            Duration::from_millis(500),
+            recv_udp_connected(&sock, &mut buf),
+        )
+        .await
+        .expect("recv_udp_connected hung after SHUT_RD")
+        .expect("recv_udp_connected errored after SHUT_RD");
+        assert_eq!(size, 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recv_udp_connected_skips_empty_datagram_and_delivers_payload() {
+        let recv_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let recv_addr = recv_sock.local_addr().unwrap();
+        let send_sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let send_addr = send_sock.local_addr().unwrap();
+        recv_sock.connect(send_addr).await.unwrap();
+        send_sock.connect(recv_addr).await.unwrap();
+
+        send_sock.send(b"").await.unwrap();
+        let follow_up = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            send_sock.send(b"payload").await.unwrap();
+        });
+
+        let mut buf = [0u8; 64];
+        let size = tokio::time::timeout(
+            Duration::from_millis(500),
+            recv_udp_connected(&recv_sock, &mut buf),
+        )
+        .await
+        .expect("recv_udp_connected timed out waiting for follow-up datagram")
+        .expect("recv_udp_connected failed");
+        follow_up.await.unwrap();
+        assert_eq!(&buf[..size], b"payload");
     }
 
     #[test]

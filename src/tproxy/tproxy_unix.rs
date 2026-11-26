@@ -897,8 +897,15 @@ async fn relay_udp_packet(
                     }
                 }
             },
-            data = source_socket.recv(&mut src_buffer) => {
+            data = common::recv_udp_connected(&source_socket, &mut src_buffer) => {
                 match data {
+                    Ok(0) => {
+                        debug!(
+                            "udp relay closing session for {} on source socket EOF",
+                            target_sockaddr
+                        );
+                        break;
+                    }
                     Ok(size) => {
                         sleep.as_mut().set(tokio::time::sleep(timeout));
                         match target_socket.send_to(&src_buffer[..size], crate::rules::TargetAddr::Ip(wire_target)).await {
@@ -927,9 +934,14 @@ async fn relay_udp_packet(
             },
             val = target_socket.recv_from(&mut dst_buffer) => {
                 match val {
+                    Ok((0, _)) => {
+                        debug!(
+                            "udp relay closing session for {} on target socket EOF",
+                            target_sockaddr
+                        );
+                        break;
+                    }
                     Ok((size, addr)) => {
-                        sleep.as_mut().set(tokio::time::sleep(timeout));
-
                         // Note: full-cone NAT requires IP addresses rather than unresolved domain names.
                         let response_addr = common::extract_udp_response_ip(&addr);
 
@@ -1009,6 +1021,7 @@ async fn relay_udp_packet(
                         match r {
                             Ok(sent) => {
                                 if sent > 0 {
+                                    sleep.as_mut().set(tokio::time::sleep(timeout));
                                     UDP_STATS.add_bytes(size as u64);
                                 }
                             }

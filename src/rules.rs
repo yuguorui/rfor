@@ -986,9 +986,42 @@ pub trait ProxyDgram: Send + Sync {
 #[async_trait::async_trait]
 impl ProxyDgram for UdpSocket {
     async fn recv_from(&self, buf: &mut [u8]) -> tokio::io::Result<(usize, TargetAddr)> {
-        self.recv_from(buf)
-            .await
-            .map(|(size, addr)| (size, TargetAddr::Ip(addr)))
+        loop {
+            let ready = self
+                .ready(tokio::io::Interest::READABLE | tokio::io::Interest::ERROR)
+                .await?;
+            match self.try_recv_from(buf) {
+                Ok((0, addr)) => {
+                    if ready.is_read_closed() {
+                        return Ok((0, TargetAddr::Ip(addr)));
+                    }
+                    // Probe once to clear readiness after a single empty datagram;
+                    // a second immediate Ok((0, _)) confirms sticky EOF.
+                    match self.try_recv_from(buf) {
+                        Ok((0, eof_addr)) => return Ok((0, TargetAddr::Ip(eof_addr))),
+                        Ok((next_size, next_addr)) => {
+                            return Ok((next_size, TargetAddr::Ip(next_addr)));
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(e) => return Err(e),
+                    }
+                }
+                Ok((size, addr)) => return Ok((size, TargetAddr::Ip(addr))),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::InvalidInput && ready.is_read_closed() =>
+                {
+                    // On macOS/BSD, recvfrom() on a SHUT_RD / SS_DEFUNCT / SBS_CANTRCVMORE
+                    // UDP socket returns 0 bytes with an unpopulated sockaddr (AF_UNSPEC),
+                    // which std translates to InvalidInput. Surface that as a clean EOF.
+                    return Ok((
+                        0,
+                        TargetAddr::Ip(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))),
+                    ));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     async fn send_to(&self, buf: &[u8], target: TargetAddr) -> tokio::io::Result<usize> {
@@ -1199,5 +1232,56 @@ mod resolution_tests {
             resolve_host_port("[::1]", 1080).await.unwrap(),
             SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1080)
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod udp_dgram_tests {
+    use super::*;
+    use std::os::fd::AsRawFd;
+
+    #[tokio::test]
+    async fn udp_proxy_dgram_returns_eof_after_shutdown_read() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(peer.local_addr().unwrap()).await.unwrap();
+
+        let ret = unsafe { nix::libc::shutdown(sock.as_raw_fd(), nix::libc::SHUT_RD) };
+        assert_eq!(
+            ret,
+            0,
+            "shutdown(SHUT_RD) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let dgram: &dyn ProxyDgram = &sock;
+        let mut buf = [0u8; 64];
+        let (size, _) = tokio::time::timeout(Duration::from_millis(500), dgram.recv_from(&mut buf))
+            .await
+            .expect("ProxyDgram::recv_from hung after SHUT_RD")
+            .expect("ProxyDgram::recv_from errored after SHUT_RD");
+        assert_eq!(size, 0);
+    }
+
+    #[tokio::test]
+    async fn udp_proxy_dgram_skips_single_empty_datagram_and_delivers_next() {
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let recv_addr = recv_sock.local_addr().unwrap();
+        let send_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        send_sock.send_to(b"", recv_addr).await.unwrap();
+        let follow_up = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            send_sock.send_to(b"ok", recv_addr).await.unwrap();
+        });
+
+        let dgram: &dyn ProxyDgram = &recv_sock;
+        let mut buf = [0u8; 64];
+        let (size, _) = tokio::time::timeout(Duration::from_millis(500), dgram.recv_from(&mut buf))
+            .await
+            .expect("ProxyDgram::recv_from timed out waiting for follow-up datagram")
+            .expect("ProxyDgram::recv_from failed");
+        follow_up.await.unwrap();
+        assert_eq!(&buf[..size], b"ok");
     }
 }

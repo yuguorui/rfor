@@ -680,14 +680,38 @@ RECOVER_PING_OUT=$(ping -n -c 2 -t 4 1.1.1.1 2>&1) || fail "DIRECT ICMP failed a
 assert_no_unreachable_since "$RECOVER_MARK" "offline recovery"
 pass "network recovery installed bypass/scoped routes and restored DIRECT TCP/UDP/ICMP + PROXY TCP ($RECOVER_CODE/$RECOVER_PROXY_CODE)"
 
-# 9b. Running online -> disconnect -> auto withdraw + low CPU -> reconnect -> auto recover
+# 9b. Running online -> disconnect -> auto withdraw + close UDP sessions + low CPU -> reconnect -> auto recover
+"$PYTHON_BIN" - <<'PY'
+import socket
+for port, payload in ((9999, b"bypass-probe"), (443, b"relay-probe")):
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.sendto(payload, ("1.1.1.1", port))
+    finally:
+        sock.close()
+PY
+j=0
+while [ "$j" -lt 20 ]; do
+    if grep -q 'udp bypass: create tunnel .*<-> 1\.1\.1\.1:9999' "$LOG" 2>/dev/null &&
+        grep -q 'udp relay: create tunnel .*<-> 1\.1\.1\.1:443' "$LOG" 2>/dev/null; then
+        break
+    fi
+    sleep 0.1
+    j=$((j + 1))
+done
+grep -q 'udp bypass: create tunnel .*<-> 1\.1\.1\.1:9999' "$LOG" || fail "bypass UDP session 1.1.1.1:9999 was not created before disconnect"
+grep -q 'udp relay: create tunnel .*<-> 1\.1\.1\.1:443' "$LOG" || fail "intercepted UDP session 1.1.1.1:443 was not created before disconnect"
+DISCONNECT_MARK=$(wc -l <"$LOG" | tr -d ' ')
+
 route -n delete default >/dev/null 2>&1 || true
 route -n delete -inet -ifscope "$ORIG_EGRESS_IF" default "$ORIG_GW" >/dev/null 2>&1 || true
 wait_for_routes_withdrawn || fail "rfor did not withdraw split-default routes after disconnect"
 curl -4 -sS --noproxy '*' --max-time 2 -o /dev/null "$TCP_URL" >/dev/null 2>&1 || true
 sleep 1.5
+tail -n +"$((DISCONNECT_MARK + 1))" "$LOG" | grep -q 'closing session for 1\.1\.1\.1:9999 on egress change' || fail "bypass UDP session 1.1.1.1:9999 did not close on egress change"
+tail -n +"$((DISCONNECT_MARK + 1))" "$LOG" | grep -q 'closing session for 1\.1\.1\.1:443 on egress change' || fail "intercepted UDP session 1.1.1.1:443 did not close on egress change"
 check_low_cpu "$PID" "post-disconnect idle"
-pass "disconnect withdrew split-default routes and kept CPU low"
+pass "disconnect withdrew split-default routes, closed UDP sessions, and kept CPU low"
 
 route -n add default "$ORIG_GW" >/dev/null || fail "failed to restore default route after disconnect"
 wait_for_routes_active "$ORIG_GW" "$ORIG_EGRESS_IF" || fail "rfor did not re-install routes after reconnect"
@@ -697,9 +721,11 @@ case "$RECOVER2_CODE" in
     2*|3*) ;;
     *) fail "HTTPS through utun failed after reconnect ($RECOVER2_CODE)" ;;
 esac
+"$PYTHON_BIN" "$DNS_HELPER" check "$DNS_SERVER" "$DNS_NAME" 0 >/dev/null || fail "DIRECT UDP DNS failed after reconnect"
 RECONNECT_PING_OUT=$(ping -n -c 2 -t 4 1.1.1.1 2>&1) || fail "DIRECT ICMP failed after reconnect: $RECONNECT_PING_OUT"
+check_low_cpu "$PID" "post-reconnect"
 assert_no_unreachable_since "$RECONNECT_MARK" "reconnect"
-pass "reconnect restored routes, TCP, and ICMP cleanly ($RECOVER2_CODE)"
+pass "reconnect restored routes, TCP, UDP DNS, and ICMP cleanly ($RECOVER2_CODE)"
 
 stop_and_verify_clean 1
 

@@ -23,6 +23,28 @@ use super::netstack_macos::{self, NetStackConfig, StackTcpStream, TcpListener, U
 use super::utun_macos;
 
 const UDP_REPLY_CHANNEL_SIZE: usize = 1024;
+const FALLBACK_BYPASS_UDP_MAX_SESSIONS: usize = 1024;
+
+fn bypass_udp_max_sessions(udp_max_sessions: usize) -> usize {
+    if udp_max_sessions > 0 {
+        udp_max_sessions
+    } else {
+        FALLBACK_BYPASS_UDP_MAX_SESSIONS
+    }
+}
+
+async fn wait_egress_change(
+    egress_rx: &mut Option<tokio::sync::watch::Receiver<(Option<u32>, Option<u32>)>>,
+) {
+    match egress_rx {
+        Some(rx) => {
+            if rx.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
 
 #[derive(Debug, Clone)]
 struct PortFilter {
@@ -169,8 +191,9 @@ pub async fn tproxy_worker() -> Result<()> {
         for tcp_stack in tcp_stacks {
             tasks.spawn(async move { tcp_stack.run().await });
         }
+        let icmp_egress_rx = egress_rx.clone();
         tasks.spawn(async move {
-            super::icmp_macos::icmp_worker(icmp_req_rx, icmp_reply_tx, local_traffic, egress_rx)
+            super::icmp_macos::icmp_worker(icmp_req_rx, icmp_reply_tx, local_traffic, icmp_egress_rx)
                 .await
         });
         if local_traffic {
@@ -206,7 +229,10 @@ pub async fn tproxy_worker() -> Result<()> {
         });
 
         let udp_ports = Arc::clone(&port_filter);
-        tasks.spawn(async move { udp_loop(udp_in_rx, udp_out_tx, udp_ports, udp_enable).await });
+        let udp_egress_rx = local_traffic.then_some(egress_rx);
+        tasks.spawn(async move {
+            udp_loop(udp_in_rx, udp_out_tx, udp_ports, udp_enable, udp_egress_rx).await
+        });
 
         let outcome = tokio::select! {
             res = async {
@@ -332,6 +358,7 @@ async fn utun_read_loop(
                 }
             }) {
                 Ok(Ok(0)) => {
+                    guard.clear_ready();
                     hit_enobufs = true;
                     break;
                 }
@@ -549,6 +576,7 @@ async fn udp_loop(
     udp_out_tx: mpsc::Sender<Vec<u8>>,
     port_filter: Arc<PortFilter>,
     udp_enable: bool,
+    egress_rx: Option<tokio::sync::watch::Receiver<(Option<u32>, Option<u32>)>>,
 ) -> Result<()> {
     let (reply_tx, mut reply_rx) = mpsc::channel::<UdpReplyMsg>(UDP_REPLY_CHANNEL_SIZE);
 
@@ -564,6 +592,7 @@ async fn udp_loop(
     });
 
     let max_sessions = get_settings().read().await.udp_max_sessions;
+    let max_bypass_sessions = bypass_udp_max_sessions(max_sessions);
 
     let read_result: Result<()> = async {
         while let Some((payload, source_sockaddr, target_sockaddr)) = udp_in_rx.recv().await {
@@ -582,6 +611,7 @@ async fn udp_loop(
                     source_sockaddr,
                     target_sockaddr,
                     bytes::Bytes::from(payload),
+                    max_bypass_sessions,
                 )
             };
             let Some(session) = session else {
@@ -589,6 +619,12 @@ async fn udp_loop(
             };
 
             let reply_tx = reply_tx.clone();
+            let mut session_egress_rx = egress_rx.clone();
+            if let Some(ref mut rx) = session_egress_rx {
+                // Mark the current egress epoch seen before binding outbound sockets
+                // so a route transition during async setup immediately closes the session.
+                let _ = rx.borrow_and_update();
+            }
             if intercept {
                 info!(
                     "udp relay: create tunnel {:?} <-> {:?} (active sessions: {})",
@@ -603,11 +639,23 @@ async fn udp_loop(
 
             tokio::spawn(async move {
                 let result = if intercept {
-                    relay_udp_packet(session.packet_rx, reply_tx, source_sockaddr, target_sockaddr)
-                        .await
+                    relay_udp_packet(
+                        session.packet_rx,
+                        reply_tx,
+                        source_sockaddr,
+                        target_sockaddr,
+                        session_egress_rx,
+                    )
+                    .await
                 } else {
-                    relay_udp_bypass(session.packet_rx, reply_tx, source_sockaddr, target_sockaddr)
-                        .await
+                    relay_udp_bypass(
+                        session.packet_rx,
+                        reply_tx,
+                        source_sockaddr,
+                        target_sockaddr,
+                        session_egress_rx,
+                    )
+                    .await
                 };
                 drop(session.lease);
 
@@ -644,16 +692,37 @@ async fn bind_bypass_udp_socket(target_addr: SocketAddr) -> Result<UdpSocket> {
 }
 
 async fn relay_udp_bypass(
-    mut packet_rx: mpsc::Receiver<bytes::Bytes>,
+    packet_rx: mpsc::Receiver<bytes::Bytes>,
     reply_tx: mpsc::Sender<UdpReplyMsg>,
     source_sockaddr: SocketAddr,
     target_sockaddr: SocketAddr,
+    egress_rx: Option<tokio::sync::watch::Receiver<(Option<u32>, Option<u32>)>>,
 ) -> Result<()> {
     let udp_timeout = get_settings().read().await.udp_timeout;
     let out_sock = bind_bypass_udp_socket(target_sockaddr).await?;
     out_sock.connect(target_sockaddr).await?;
 
-    let timeout_dur = Duration::from_secs(udp_timeout);
+    run_udp_bypass_loop(
+        packet_rx,
+        reply_tx,
+        out_sock,
+        source_sockaddr,
+        target_sockaddr,
+        Duration::from_secs(udp_timeout),
+        egress_rx,
+    )
+    .await
+}
+
+async fn run_udp_bypass_loop(
+    mut packet_rx: mpsc::Receiver<bytes::Bytes>,
+    reply_tx: mpsc::Sender<UdpReplyMsg>,
+    out_sock: UdpSocket,
+    source_sockaddr: SocketAddr,
+    target_sockaddr: SocketAddr,
+    timeout_dur: Duration,
+    mut egress_rx: Option<tokio::sync::watch::Receiver<(Option<u32>, Option<u32>)>>,
+) -> Result<()> {
     let sleep = tokio::time::sleep(timeout_dur);
     tokio::pin!(sleep);
     let mut buf = vec![0u8; 0x10000];
@@ -668,9 +737,13 @@ async fn relay_udp_bypass(
                     break;
                 }
             }
-            recv_res = out_sock.recv(&mut buf) => {
+            recv_res = common::recv_udp_connected(&out_sock, &mut buf) => {
                 match recv_res {
-                    Ok(size) if size > 0 => {
+                    Ok(0) => {
+                        debug!("bypass udp closing session for {} on socket EOF", target_sockaddr);
+                        break;
+                    }
+                    Ok(size) => {
                         sleep.as_mut().set(tokio::time::sleep(timeout_dur));
                         if reply_tx
                             .send((buf[..size].to_vec(), target_sockaddr, source_sockaddr))
@@ -680,13 +753,16 @@ async fn relay_udp_bypass(
                             break;
                         }
                     }
-                    Ok(_) => {}
                     Err(err) if common::is_udp_peer_closed(&err) => break,
                     Err(err) => {
                         debug!("bypass udp recv failed for {}: {}", target_sockaddr, err);
                         break;
                     }
                 }
+            }
+            _ = wait_egress_change(&mut egress_rx) => {
+                debug!("bypass udp closing session for {} on egress change", target_sockaddr);
+                break;
             }
             _ = &mut sleep => break,
         }
@@ -727,11 +803,23 @@ fn allow_fullcone_peer(
     true
 }
 
+struct UdpRelayLoopConfig {
+    source_sockaddr: SocketAddr,
+    target_sockaddr: SocketAddr,
+    dst_addr: TargetAddr,
+    timeout: Duration,
+    udp_fullcone: bool,
+    fullcone_max_sockets: usize,
+    peer_idle_timeout: Duration,
+    fullcone_rate_limit: u32,
+}
+
 async fn relay_udp_packet(
     mut packet_rx: mpsc::Receiver<bytes::Bytes>,
     reply_tx: mpsc::Sender<UdpReplyMsg>,
     source_sockaddr: SocketAddr,
     target_sockaddr: SocketAddr,
+    egress_rx: Option<tokio::sync::watch::Receiver<(Option<u32>, Option<u32>)>>,
 ) -> Result<()> {
     let settings = get_settings().read().await;
     let udp_fullcone = settings.udp_fullcone;
@@ -779,25 +867,44 @@ async fn relay_udp_packet(
         UDP_STATS.add_bytes(packet.len() as u64);
     }
 
-    let timeout = common::udp_session_timeout(sniffed_proto, udp_timeout);
-    let peer_idle_timeout = Duration::from_secs(fullcone_socket_timeout);
-    let sleep = tokio::time::sleep(timeout);
+    let cfg = UdpRelayLoopConfig {
+        source_sockaddr,
+        target_sockaddr,
+        dst_addr,
+        timeout: common::udp_session_timeout(sniffed_proto, udp_timeout),
+        udp_fullcone,
+        fullcone_max_sockets,
+        peer_idle_timeout: Duration::from_secs(fullcone_socket_timeout),
+        fullcone_rate_limit,
+    };
+    run_udp_relay_loop(packet_rx, reply_tx, target_socket, cfg, egress_rx).await
+}
+
+async fn run_udp_relay_loop(
+    mut packet_rx: mpsc::Receiver<bytes::Bytes>,
+    reply_tx: mpsc::Sender<UdpReplyMsg>,
+    target_socket: Box<dyn crate::rules::ProxyDgram>,
+    cfg: UdpRelayLoopConfig,
+    mut egress_rx: Option<tokio::sync::watch::Receiver<(Option<u32>, Option<u32>)>>,
+) -> Result<()> {
+    let sleep = tokio::time::sleep(cfg.timeout);
     tokio::pin!(sleep);
 
     let mut fullcone_peers = HashMap::<SocketAddr, Instant>::new();
-    let mut rate_limiter = common::FullconeRateLimiter::new(fullcone_rate_limit);
+    let mut rate_limiter = common::FullconeRateLimiter::new(cfg.fullcone_rate_limit);
     let mut dst_buffer = vec![0u8; 0x10000];
 
     loop {
         tokio::select! {
-            Some(packet) = packet_rx.recv() => {
-                sleep.as_mut().set(tokio::time::sleep(timeout));
-                match target_socket.send_to(&packet, TargetAddr::Ip(target_sockaddr)).await {
+            maybe_packet = packet_rx.recv() => {
+                let Some(packet) = maybe_packet else { break };
+                sleep.as_mut().set(tokio::time::sleep(cfg.timeout));
+                match target_socket.send_to(&packet, TargetAddr::Ip(cfg.target_sockaddr)).await {
                     Ok(_) => {
                         UDP_STATS.add_bytes(packet.len() as u64);
                         debug!(
                             "udp relay: {:?} -> {} with bytes {}",
-                            source_sockaddr, &dst_addr, packet.len()
+                            cfg.source_sockaddr, &cfg.dst_addr, packet.len()
                         );
                     }
                     Err(e) => {
@@ -808,12 +915,11 @@ async fn relay_udp_packet(
             }
             val = target_socket.recv_from(&mut dst_buffer) => {
                 match val {
+                    Ok((0, _)) => {
+                        debug!("udp relay closing session for {} on socket EOF", cfg.target_sockaddr);
+                        break;
+                    }
                     Ok((size, addr)) => {
-                        sleep.as_mut().set(tokio::time::sleep(timeout));
-                        if size == 0 {
-                            continue;
-                        }
-
                         let Some(resp_ip) =
                             common::extract_udp_response_ip(&addr).map(common::unmap_ipv4_mapped)
                         else {
@@ -821,21 +927,21 @@ async fn relay_udp_packet(
                         };
 
                         let is_expected_target = common::canonical_ipv6(resp_ip.ip())
-                            == common::canonical_ipv6(target_sockaddr.ip())
-                            && resp_ip.port() == target_sockaddr.port();
+                            == common::canonical_ipv6(cfg.target_sockaddr.ip())
+                            && resp_ip.port() == cfg.target_sockaddr.port();
 
                         let reply_src = if is_expected_target {
-                            target_sockaddr
-                        } else if udp_fullcone {
-                            if resp_ip.is_ipv4() != source_sockaddr.is_ipv4() {
+                            cfg.target_sockaddr
+                        } else if cfg.udp_fullcone {
+                            if resp_ip.is_ipv4() != cfg.source_sockaddr.is_ipv4() {
                                 continue;
                             }
                             if !allow_fullcone_peer(
                                 &mut fullcone_peers,
                                 &mut rate_limiter,
                                 resp_ip,
-                                fullcone_max_sockets,
-                                peer_idle_timeout,
+                                cfg.fullcone_max_sockets,
+                                cfg.peer_idle_timeout,
                             ) {
                                 continue;
                             }
@@ -844,9 +950,10 @@ async fn relay_udp_packet(
                             continue;
                         };
 
+                        sleep.as_mut().set(tokio::time::sleep(cfg.timeout));
                         UDP_STATS.add_bytes(size as u64);
                         if reply_tx
-                            .send((dst_buffer[..size].to_vec(), reply_src, source_sockaddr))
+                            .send((dst_buffer[..size].to_vec(), reply_src, cfg.source_sockaddr))
                             .await
                             .is_err()
                         {
@@ -859,6 +966,10 @@ async fn relay_udp_packet(
                         break;
                     }
                 }
+            }
+            _ = wait_egress_change(&mut egress_rx) => {
+                debug!("udp relay closing session for {} on egress change", cfg.target_sockaddr);
+                break;
             }
             _ = &mut sleep => break,
         }
@@ -1243,5 +1354,194 @@ mod tests {
         assert_eq!(u16::from_be_bytes([raw_reply[40], raw_reply[41]]), 9001);
         assert_eq!(u16::from_be_bytes([raw_reply[42], raw_reply[43]]), 51000);
         assert_eq!(&raw_reply[48..], b"udp6-reply");
+    }
+
+    #[tokio::test]
+    async fn udp_bypass_loop_exits_on_eof_and_egress_change() {
+        assert_eq!(bypass_udp_max_sessions(0), FALLBACK_BYPASS_UDP_MAX_SESSIONS);
+        assert_eq!(bypass_udp_max_sessions(128), 128);
+
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let out_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        out_sock.connect(peer_addr).await.unwrap();
+        let ret = unsafe { nix::libc::shutdown(out_sock.as_raw_fd(), nix::libc::SHUT_RD) };
+        assert_eq!(
+            ret,
+            0,
+            "shutdown(SHUT_RD) failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let (_pkt_tx, pkt_rx) = mpsc::channel(8);
+        let (reply_tx, _reply_rx) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            run_udp_bypass_loop(
+                pkt_rx,
+                reply_tx,
+                out_sock,
+                "127.0.0.1:40000".parse().unwrap(),
+                peer_addr,
+                Duration::from_secs(30),
+                None,
+            ),
+        )
+        .await
+        .expect("bypass loop spun or hung on SHUT_RD EOF")
+        .unwrap();
+
+        let out_sock2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (_pkt_tx2, pkt_rx2) = mpsc::channel(8);
+        let (reply_tx2, _reply_rx2) = mpsc::channel(8);
+        let (egress_tx, mut egress_rx) = tokio::sync::watch::channel((Some(1u32), None));
+        let _ = egress_rx.borrow_and_update();
+        let notifier = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = egress_tx.send((None, None));
+        });
+
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            run_udp_bypass_loop(
+                pkt_rx2,
+                reply_tx2,
+                out_sock2,
+                "127.0.0.1:40001".parse().unwrap(),
+                "127.0.0.1:9999".parse().unwrap(),
+                Duration::from_secs(30),
+                Some(egress_rx),
+            ),
+        )
+        .await
+        .expect("bypass loop did not exit on egress change")
+        .unwrap();
+        notifier.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_relay_loop_exits_on_eof_channel_close_and_egress_change() {
+        let make_cfg = |target_sockaddr: SocketAddr| UdpRelayLoopConfig {
+            source_sockaddr: "127.0.0.1:41000".parse().unwrap(),
+            target_sockaddr,
+            dst_addr: TargetAddr::Ip(target_sockaddr),
+            timeout: Duration::from_secs(30),
+            udp_fullcone: false,
+            fullcone_max_sockets: 64,
+            peer_idle_timeout: Duration::from_secs(30),
+            fullcone_rate_limit: 0,
+        };
+
+        // 1. Sticky EOF via SHUT_RD exits immediately.
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let sock_eof = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock_eof.connect(peer_addr).await.unwrap();
+        let ret = unsafe { nix::libc::shutdown(sock_eof.as_raw_fd(), nix::libc::SHUT_RD) };
+        assert_eq!(
+            ret,
+            0,
+            "shutdown(SHUT_RD) failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let (_pkt_tx1, pkt_rx1) = mpsc::channel(8);
+        let (reply_tx1, _reply_rx1) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            run_udp_relay_loop(
+                pkt_rx1,
+                reply_tx1,
+                Box::new(sock_eof),
+                make_cfg(peer_addr),
+                None,
+            ),
+        )
+        .await
+        .expect("relay loop spun or hung on SHUT_RD EOF")
+        .unwrap();
+
+        // 2. Closed packet_rx exits immediately instead of waiting for idle timeout.
+        let sock_closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (pkt_tx2, pkt_rx2) = mpsc::channel(8);
+        drop(pkt_tx2);
+        let (reply_tx2, _reply_rx2) = mpsc::channel(8);
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            run_udp_relay_loop(
+                pkt_rx2,
+                reply_tx2,
+                Box::new(sock_closed),
+                make_cfg("127.0.0.1:5353".parse().unwrap()),
+                None,
+            ),
+        )
+        .await
+        .expect("relay loop did not exit when packet_rx closed")
+        .unwrap();
+
+        // 3. Egress change exits immediately.
+        let sock_egress = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (_pkt_tx3, pkt_rx3) = mpsc::channel(8);
+        let (reply_tx3, _reply_rx3) = mpsc::channel(8);
+        let (egress_tx, mut egress_rx) = tokio::sync::watch::channel((Some(1u32), None));
+        let _ = egress_rx.borrow_and_update();
+        let notifier = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let _ = egress_tx.send((Some(2u32), None));
+        });
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            run_udp_relay_loop(
+                pkt_rx3,
+                reply_tx3,
+                Box::new(sock_egress),
+                make_cfg("127.0.0.1:443".parse().unwrap()),
+                Some(egress_rx),
+            ),
+        )
+        .await
+        .expect("relay loop did not exit on egress change")
+        .unwrap();
+        notifier.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn udp_relay_loop_does_not_refresh_timeout_on_unexpected_peer() {
+        let target_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let recv_addr = target_sock.local_addr().unwrap();
+        let unexpected_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        let spammer = tokio::spawn(async move {
+            for _ in 0..15 {
+                let _ = unexpected_peer.send_to(b"stray", recv_addr).await;
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        });
+
+        let expected_target: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let cfg = UdpRelayLoopConfig {
+            source_sockaddr: "127.0.0.1:41001".parse().unwrap(),
+            target_sockaddr: expected_target,
+            dst_addr: TargetAddr::Ip(expected_target),
+            timeout: Duration::from_millis(150),
+            udp_fullcone: false,
+            fullcone_max_sockets: 64,
+            peer_idle_timeout: Duration::from_secs(30),
+            fullcone_rate_limit: 0,
+        };
+        let (_pkt_tx, pkt_rx) = mpsc::channel(8);
+        let (reply_tx, mut reply_rx) = mpsc::channel(8);
+
+        let started = Instant::now();
+        tokio::time::timeout(
+            Duration::from_millis(450),
+            run_udp_relay_loop(pkt_rx, reply_tx, Box::new(target_sock), cfg, None),
+        )
+        .await
+        .expect("unexpected peer packets refreshed idle timeout")
+        .unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(120));
+        assert!(reply_rx.try_recv().is_err());
+        spammer.abort();
     }
 }
