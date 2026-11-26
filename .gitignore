@@ -1,5 +1,6 @@
 target/
 config.*ml
+!.cargo/config.toml
 *.mmdb
 geoip.dat
 geosite.dat

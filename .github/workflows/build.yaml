@@ -43,7 +43,7 @@ jobs:
 
       - name: Build with cross
         env:
-          RUSTFLAGS: '-C target-feature=+crt-static'
+          RUSTFLAGS: '-C target-feature=+crt-static -C force-frame-pointers=yes'
         run: |
           cross build --release --target ${{ matrix.target }}
 
@@ -90,6 +90,7 @@ jobs:
       - name: Build release
         env:
           MACOSX_DEPLOYMENT_TARGET: '12.0'
+          RUSTFLAGS: '-C force-frame-pointers=yes'
         run: |
           cargo build --release --target aarch64-apple-darwin
           cargo build --release --target x86_64-apple-darwin
