@@ -59,7 +59,7 @@ fail() {
     echo "--- gateway udp_server log ---" >&2
     gw_ssh 'tail -60 /tmp/rfor-fwd-test/udp_server.log 2>/dev/null || true' >&2 || true
     echo "--- gateway pf anchor ---" >&2
-    gw_ssh 'sudo pfctl -a rfor/rforfwd -sr 2>/dev/null || true' >&2 || true
+    gw_ssh "sudo pfctl -a '${PF_ANCHOR:-rfor}' -sr 2>/dev/null || true" >&2 || true
     echo "--- gateway routes and lo0 ---" >&2
     gw_ssh 'netstat -rn -f inet | head -40; ifconfig lo0' >&2 || true
     exit 1
@@ -91,7 +91,9 @@ cleanup() {
         if [ -f /tmp/rfor-fwd-test/udp_server.pid ]; then
             kill -TERM \$(cat /tmp/rfor-fwd-test/udp_server.pid) 2>/dev/null || true
         fi
-        pfctl -a rfor/rforfwd -F all >/dev/null 2>&1 || true
+        if [ -f /tmp/rfor-fwd-test/pf.anchor ]; then
+            pfctl -a \$(cat /tmp/rfor-fwd-test/pf.anchor) -F all >/dev/null 2>&1 || true
+        fi
         if [ -f /tmp/rfor-fwd-test/pf.conf.bak ]; then
             cp /tmp/rfor-fwd-test/pf.conf.bak /etc/pf.conf
             pfctl -f /etc/pf.conf >/dev/null 2>&1 || true
@@ -105,6 +107,7 @@ cleanup() {
         for ip in 203.0.113.50 203.0.113.51; do
             ifconfig lo0 -alias \$ip >/dev/null 2>&1 || true
         done
+        ifconfig en0 -alias 198.51.100.77 >/dev/null 2>&1 || true
         for ip6 in 2001:db8:50::1 2001:db8:51::1; do
             ifconfig lo0 inet6 \$ip6 delete >/dev/null 2>&1 || true
         done
@@ -235,11 +238,39 @@ gw_ssh 'sudo sh -c "
         i=\$((i + 1))
     done
     grep -q \"utun listen:\" /tmp/rfor-fwd-test/rfor.log
-    pfctl -a rfor/rforfwd -sr | grep -q \"route-to\"
-    pfctl -a rfor/rforfwd -t rfor_np4 -T show | grep -q '30\.0\.0\.0/8'
-    pfctl -a rfor/rforfwd -t rfor_np6 -T show | grep -q '2001:db8:cafe::/48'
+    anchor=\$(awk '\''/macOS forwarded PF anchor active:/ {for (i=1; i<=NF; i++) if (\$i ~ /^rfor\//) {print \$i; exit}}'\'' /tmp/rfor-fwd-test/rfor.log)
+    [ -n \"\$anchor\" ] || exit 1
+    printf '\''%s\n'\'' \"\$anchor\" >/tmp/rfor-fwd-test/pf.anchor
+    pfctl -a \"\$anchor\" -sr | grep -q \"route-to\"
+    pfctl -a \"\$anchor\" -t rfor_np4 -T show | grep -q '\''30\.0\.0\.0/8'\''
+    pfctl -a \"\$anchor\" -t rfor_np6 -T show | grep -q '\''2001:db8:cafe::/48'\''
 "' || fail "gateway forwarded-only rfor failed to initialize PF anchor"
-pass "gateway forwarded-only utun + PF route-to anchor is active"
+PF_ANCHOR=$(gw_ssh 'cat /tmp/rfor-fwd-test/pf.anchor')
+pass "gateway forwarded-only utun + PF route-to anchor ($PF_ANCHOR) is active"
+
+# Verify dynamic PF bypass table refresh when a non-loopback host IP is added/removed
+# after startup (simulating DHCP renewal or a late-starting VPN interface).
+gw_ssh "sudo sh -c '
+    ifconfig en0 alias 198.51.100.77/32
+    i=0
+    while [ \$i -lt 20 ]; do
+        pfctl -a \"$PF_ANCHOR\" -t rfor_np4 -T show 2>/dev/null | grep -q \"198\\.51\\.100\\.77\" && break
+        sleep 0.25
+        i=\$((i + 1))
+    done
+    pfctl -a \"$PF_ANCHOR\" -t rfor_np4 -T show | grep -q \"198\\.51\\.100\\.77\"
+    ifconfig en0 -alias 198.51.100.77
+    i=0
+    while [ \$i -lt 20 ]; do
+        if ! pfctl -a \"$PF_ANCHOR\" -t rfor_np4 -T show 2>/dev/null | grep -q \"198\\.51\\.100\\.77\"; then
+            break
+        fi
+        sleep 0.25
+        i=\$((i + 1))
+    done
+    ! pfctl -a \"$PF_ANCHOR\" -t rfor_np4 -T show | grep -q \"198\\.51\\.100\\.77\"
+'" || fail "dynamic PF bypass table refresh did not track post-startup host IP add/remove"
+pass "dynamic PF bypass tables refreshed automatically on host address add/remove"
 
 # Add loopback test aliases AFTER rfor-fwd loads <rfor_np4>/<rfor_np6> so PF
 # still intercepts client transit packets to these addresses on gw_utun (!lo0),
@@ -511,8 +542,44 @@ for family, dst_ip, tag in [
 PY
 pass "forwarded full-cone UDP (SIGHUP reload) delivered port-9002 replies over IPv4/IPv6 DIRECT and PROXY"
 
+# Verify no state file is created, kill -9 leaves residual PF anchor (fail-closed),
+# and restarting rfor idempotently flushes/reloads the anchor and restores forwarded HTTPS.
+gw_ssh 'sh -c "set -- /var/run/rfor-utun-*.yaml; [ ! -e \"\$1\" ]"' || fail "unexpected state file created in /var/run/rfor-utun-*.yaml"
+gw_ssh "sudo sh -c '
+    pid=\$(cat /tmp/rfor-fwd-test/rfor.pid)
+    kill -9 \$pid
+    i=0
+    while [ \$i -lt 20 ]; do
+        kill -0 \$pid 2>/dev/null || break
+        sleep 0.1
+        i=\$((i + 1))
+    done
+    pfctl -a \"$PF_ANCHOR\" -sr | grep -q route-to
+'" || fail "kill -9 did not leave expected residual PF anchor before recovery"
+pass "kill -9 confirmed forwarded-mode residual PF anchor with no state file"
+
+gw_ssh "sudo sh -c '
+    : >/tmp/rfor-fwd-test/rfor-recovered.log
+    nohup /tmp/rfor-fwd-bin -c /tmp/rfor-fwd-test/rfor-fwd.yaml -w /tmp/rfor-fwd-test >/tmp/rfor-fwd-test/rfor-recovered.log 2>&1 </dev/null &
+    echo \$! >/tmp/rfor-fwd-test/rfor.pid
+    i=0
+    while [ \$i -lt 30 ]; do
+        grep -q \"utun listen:\" /tmp/rfor-fwd-test/rfor-recovered.log 2>/dev/null && break
+        sleep 0.25
+        i=\$((i + 1))
+    done
+    grep -q \"utun listen:\" /tmp/rfor-fwd-test/rfor-recovered.log
+    pfctl -a \"$PF_ANCHOR\" -sr | grep -q route-to
+'" || fail "gateway rfor failed to reload PF anchor after kill -9"
+C_RECOVER_CODE=$(client_ssh "curl -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' https://1.1.1.1/") || C_RECOVER_CODE="000"
+case "$C_RECOVER_CODE" in
+    2*|3*) ;;
+    *) fail "forwarded HTTPS failed after kill -9 recovery ($C_RECOVER_CODE)" ;;
+esac
+pass "restart after kill -9 idempotently reloaded PF anchor and restored forwarded HTTPS ($C_RECOVER_CODE)"
+
 # Stop gateway rfor with SIGTERM and verify PF anchor + utun cleanup
-BEFORE_UTUN=$(gw_ssh "grep 'utun listen:' /tmp/rfor-fwd-test/rfor.log | tr ' ' '\n' | grep -E '^utun[0-9]+$' | head -n 1")
+BEFORE_UTUN=$(gw_ssh "grep 'utun listen:' /tmp/rfor-fwd-test/rfor-recovered.log | tr ' ' '\n' | grep -E '^utun[0-9]+$' | head -n 1")
 gw_ssh 'sudo sh -c "
     pid=\$(cat /tmp/rfor-fwd-test/rfor.pid)
     kill -TERM \$pid
@@ -528,8 +595,8 @@ gw_ssh 'sudo sh -c "
     fi
 "' || fail "gateway rfor did not exit cleanly on SIGTERM"
 
-ANCHOR_RULES=$(gw_ssh "sudo pfctl -a rfor/rforfwd -sr 2>/dev/null || true")
-[ -z "$ANCHOR_RULES" ] || fail "PF anchor rfor/rforfwd still had rules after SIGTERM: $ANCHOR_RULES"
+ANCHOR_RULES=$(gw_ssh "sudo pfctl -a '$PF_ANCHOR' -sr 2>/dev/null || true")
+[ -z "$ANCHOR_RULES" ] || fail "PF anchor $PF_ANCHOR still had rules after SIGTERM: $ANCHOR_RULES"
 if [ -n "$BEFORE_UTUN" ] && gw_ssh "ifconfig $BEFORE_UTUN >/dev/null 2>&1"; then
     fail "utun interface $BEFORE_UTUN still existed after SIGTERM"
 fi

@@ -82,8 +82,8 @@ impl Default for NetStackConfig {
         Self {
             mtu: utun_macos::UTUN_MTU as usize,
             shards,
-            tcp_rx_buf: 64 * 1024,
-            tcp_tx_buf: 64 * 1024,
+            tcp_rx_buf: crate::settings::DEFAULT_UTUN_TCP_BUFFER_SIZE,
+            tcp_tx_buf: crate::settings::DEFAULT_UTUN_TCP_BUFFER_SIZE,
             max_tcp_sockets: 2048,
             tcp_keepalive: Duration::from_secs(30),
             tcp_timeout: Duration::from_secs(120),
@@ -242,6 +242,21 @@ pub(crate) fn parse_udp_packet(pkt: &[u8]) -> Option<UdpPacketMsg> {
 
     let udp = UdpPacket::new_checked(l4_payload).ok()?;
     if udp.dst_port() == 0 {
+        return None;
+    }
+    let (smol_src, smol_dst, is_ipv6) = match (src_ip, dst_ip) {
+        (IpAddr::V4(s), IpAddr::V4(d)) => (IpAddress::Ipv4(s), IpAddress::Ipv4(d), false),
+        (IpAddr::V6(s), IpAddr::V6(d)) => (IpAddress::Ipv6(s), IpAddress::Ipv6(d), true),
+        _ => return None,
+    };
+    let csum = udp.checksum();
+    if is_ipv6 {
+        // RFC 8200 mandates a non-zero UDP checksum over IPv6.
+        if csum == 0 || !udp.verify_checksum(&smol_src, &smol_dst) {
+            return None;
+        }
+    } else if csum != 0 && !udp.verify_checksum(&smol_src, &smol_dst) {
+        // RFC 768 allows checksum == 0 (disabled) for IPv4; verify whenever non-zero.
         return None;
     }
     Some((
@@ -2165,6 +2180,29 @@ mod tests {
 
         let mcast = build_udp_packet(b"mcast", src_v6, "[ff02::1]:5353".parse().unwrap()).unwrap();
         assert!(parse_udp_packet(&mcast).is_none());
+
+        // Corrupted UDP checksums are rejected for both IPv4 and IPv6.
+        let mut bad_v4 = v4_pkt.clone();
+        bad_v4[26] ^= 0xff;
+        assert!(parse_udp_packet(&bad_v4).is_none());
+
+        // RFC 768 allows UDP checksum == 0 on IPv4.
+        let mut zero_v4 = v4_pkt.clone();
+        zero_v4[26] = 0;
+        zero_v4[27] = 0;
+        assert_eq!(
+            parse_udp_packet(&zero_v4).unwrap(),
+            (b"hello-v4".to_vec(), src_v4, dst_v4)
+        );
+
+        // RFC 8200 forbids UDP checksum == 0 and rejects corrupted checksums on IPv6.
+        let mut bad_v6 = v6_pkt.clone();
+        bad_v6[46] ^= 0xff;
+        assert!(parse_udp_packet(&bad_v6).is_none());
+        let mut zero_v6 = v6_pkt.clone();
+        zero_v6[46] = 0;
+        zero_v6[47] = 0;
+        assert!(parse_udp_packet(&zero_v6).is_none());
 
         // Sanity check UdpRepr checksum validity on emitted packet.
         let parsed_ip = Ipv6Packet::new_checked(&v6_pkt).unwrap();

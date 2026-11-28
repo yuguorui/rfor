@@ -52,23 +52,33 @@ struct PortFilter {
 }
 
 impl PortFilter {
-    fn parse(ports: &str) -> Self {
+    /// Parse a canonical comma-separated port list (`80,443,8080:8082`).
+    /// Rejects malformed tokens instead of silently ignoring them (avoiding fail-open).
+    fn parse(ports: &str) -> Result<Self> {
         let mut ranges = Vec::new();
         for token in ports.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let sep = if token.contains(':') { ':' } else { '-' };
-            if let Some((start, end)) = token.split_once(sep) {
-                if let (Ok(s), Ok(e)) = (start.trim().parse::<u16>(), end.trim().parse::<u16>()) {
-                    if s <= e {
-                        ranges.push(s..=e);
-                    } else {
-                        ranges.push(e..=s);
-                    }
+            if let Some((start, end)) = token.split_once(':') {
+                let s = start
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| anyhow!("invalid port range start in '{}'", token))?;
+                let e = end
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| anyhow!("invalid port range end in '{}'", token))?;
+                if s <= e {
+                    ranges.push(s..=e);
+                } else {
+                    ranges.push(e..=s);
                 }
-            } else if let Ok(port) = token.parse::<u16>() {
+            } else {
+                let port = token
+                    .parse::<u16>()
+                    .map_err(|_| anyhow!("invalid port token '{}'", token))?;
                 ranges.push(port..=port);
             }
         }
-        Self { ranges }
+        Ok(Self { ranges })
     }
 
     fn matches(&self, port: u16) -> bool {
@@ -102,6 +112,7 @@ pub async fn tproxy_worker() -> Result<()> {
         utun_name_pref,
         egress_interface,
         proxy_chain,
+        tcp_buffer_size,
         bypass_cidrs,
         udp_enable,
         disable_ipv6,
@@ -115,12 +126,14 @@ pub async fn tproxy_worker() -> Result<()> {
                 utun_name,
                 egress_interface,
                 proxy_chain,
+                tcp_buffer_size,
             } => (
                 *local_traffic,
                 ports.clone(),
                 utun_name.clone(),
                 egress_interface.clone(),
                 proxy_chain.clone(),
+                *tcp_buffer_size,
                 settings.bypass_cidrs.clone(),
                 settings.udp_enable,
                 settings.disable_ipv6,
@@ -151,7 +164,12 @@ pub async fn tproxy_worker() -> Result<()> {
     );
 
     let result = async {
-        let port_filter = Arc::new(PortFilter::parse(&ports));
+        let port_filter = Arc::new(PortFilter::parse(&ports)?);
+        let bypass_filter = Arc::new(if local_traffic {
+            utun_macos::BypassFilter::for_local(&bypass_cidrs)
+        } else {
+            utun_macos::BypassFilter::empty()
+        });
         let utun_async = Arc::new(
             // SAFETY: utun_fd is an OwnedFd that remains open and uniquely owned
             // by the AsyncFd until AsyncFd is dropped.
@@ -163,6 +181,8 @@ pub async fn tproxy_worker() -> Result<()> {
         const ICMP_CHANNEL_SIZE: usize = 256;
         let stack_config = NetStackConfig {
             mtu: utun_macos::UTUN_MTU as usize,
+            tcp_rx_buf: tcp_buffer_size,
+            tcp_tx_buf: tcp_buffer_size,
             ..Default::default()
         };
         let (tcp_out_tx, tcp_out_rx) =
@@ -176,8 +196,9 @@ pub async fn tproxy_worker() -> Result<()> {
             netstack_macos::create_sharded_tcp_stack(stack_config.clone(), tcp_out_tx)?;
 
         info!(
-            "utun TCP stack initialized: shards={}, shard_in_cap={}, shard_egress_cap={}, tcp_out_cap={}, max_sockets={}",
+            "utun TCP stack initialized: shards={}, tcp_buf={}, shard_in_cap={}, shard_egress_cap={}, tcp_out_cap={}, max_sockets={}",
             tcp_router.shard_count(),
+            stack_config.tcp_rx_buf,
             stack_config.shard_in_channel_size(),
             stack_config.shard_max_pending_egress(),
             stack_config.tcp_out_channel_size(),
@@ -199,16 +220,14 @@ pub async fn tproxy_worker() -> Result<()> {
         if local_traffic {
             let mon_utun = utun_ifname.clone();
             let mon_egress = egress_interface.clone();
+            tasks.spawn(async move {
+                utun_macos::route_monitor_loop(mon_utun, mon_egress, disable_ipv6, egress_tx).await
+            });
+        } else {
+            let mon_utun = utun_ifname.clone();
             let mon_bypass = bypass_cidrs.clone();
             tasks.spawn(async move {
-                utun_macos::route_monitor_loop(
-                    mon_utun,
-                    mon_egress,
-                    disable_ipv6,
-                    mon_bypass,
-                    egress_tx,
-                )
-                .await
+                utun_macos::pf_table_monitor_loop(mon_utun, disable_ipv6, mon_bypass).await
             });
         }
 
@@ -223,15 +242,33 @@ pub async fn tproxy_worker() -> Result<()> {
         });
 
         let tcp_ports = Arc::clone(&port_filter);
+        let tcp_bypass = Arc::clone(&bypass_filter);
+        let tcp_egress_rx = local_traffic.then_some(egress_rx.clone());
         let max_concurrent_tcp = stack_config.max_tcp_sockets;
         tasks.spawn(async move {
-            tcp_accept_loop(tcp_listener, tcp_ports, max_concurrent_tcp).await
+            tcp_accept_loop(
+                tcp_listener,
+                tcp_ports,
+                tcp_bypass,
+                max_concurrent_tcp,
+                tcp_egress_rx,
+            )
+            .await
         });
 
         let udp_ports = Arc::clone(&port_filter);
+        let udp_bypass = Arc::clone(&bypass_filter);
         let udp_egress_rx = local_traffic.then_some(egress_rx);
         tasks.spawn(async move {
-            udp_loop(udp_in_rx, udp_out_tx, udp_ports, udp_enable, udp_egress_rx).await
+            udp_loop(
+                udp_in_rx,
+                udp_out_tx,
+                udp_ports,
+                udp_bypass,
+                udp_enable,
+                udp_egress_rx,
+            )
+            .await
         });
 
         let outcome = tokio::select! {
@@ -509,7 +546,9 @@ async fn utun_write_loop(
 async fn tcp_accept_loop(
     mut listener: TcpListener,
     port_filter: Arc<PortFilter>,
+    bypass_filter: Arc<utun_macos::BypassFilter>,
     max_concurrent: usize,
+    egress_rx: Option<tokio::sync::watch::Receiver<(Option<u32>, Option<u32>)>>,
 ) -> Result<()> {
     let limiter = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
     let mut overload_log = RateLimitedLog::new(Duration::from_secs(5));
@@ -523,19 +562,39 @@ async fn tcp_accept_loop(
             continue;
         };
         let port_filter = Arc::clone(&port_filter);
+        let bypass_filter = Arc::clone(&bypass_filter);
+        let mut conn_egress_rx = egress_rx.clone();
+        if let Some(ref mut rx) = conn_egress_rx {
+            let _ = rx.borrow_and_update();
+        }
         tokio::spawn(async move {
             let _permit = permit;
-            let res = if port_filter.matches(orig_dst.port()) {
-                handle_tcp(&mut stream, client_addr, orig_dst).await
-            } else {
-                bypass_tcp(&mut stream, orig_dst).await
+            let relay_fut = async {
+                if port_filter.matches(orig_dst.port())
+                    && !bypass_filter.matches(orig_dst.ip())
+                {
+                    handle_tcp(&mut stream, client_addr, orig_dst).await
+                } else {
+                    bypass_tcp(&mut stream, orig_dst).await
+                }
             };
-            if let Err(err) = res {
-                stream.abort();
-                error!(
-                    "TCP connection failed: {} -> {}, error: {:#}",
-                    client_addr, orig_dst, err
-                );
+            tokio::select! {
+                res = relay_fut => {
+                    if let Err(err) = res {
+                        stream.abort();
+                        error!(
+                            "TCP connection failed: {} -> {}, error: {:#}",
+                            client_addr, orig_dst, err
+                        );
+                    }
+                }
+                _ = wait_egress_change(&mut conn_egress_rx) => {
+                    debug!(
+                        "TCP closing connection {} -> {} on egress change",
+                        client_addr, orig_dst
+                    );
+                    stream.abort();
+                }
             }
         });
     }
@@ -575,6 +634,7 @@ async fn udp_loop(
     mut udp_in_rx: mpsc::Receiver<UdpPacketMsg>,
     udp_out_tx: mpsc::Sender<Vec<u8>>,
     port_filter: Arc<PortFilter>,
+    bypass_filter: Arc<utun_macos::BypassFilter>,
     udp_enable: bool,
     egress_rx: Option<tokio::sync::watch::Receiver<(Option<u32>, Option<u32>)>>,
 ) -> Result<()> {
@@ -598,7 +658,9 @@ async fn udp_loop(
         while let Some((payload, source_sockaddr, target_sockaddr)) = udp_in_rx.recv().await {
             let source_sockaddr = common::unmap_ipv4_mapped(source_sockaddr);
             let target_sockaddr = common::unmap_ipv4_mapped(target_sockaddr);
-            let intercept = udp_enable && port_filter.matches(target_sockaddr.port());
+            let intercept = udp_enable
+                && port_filter.matches(target_sockaddr.port())
+                && !bypass_filter.matches(target_sockaddr.ip());
             let session = if intercept {
                 common::dispatch_udp_session(
                     source_sockaddr,
@@ -985,12 +1047,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn port_filter_parses_empty_singles_and_ranges() {
-        let all = PortFilter::parse("");
+    fn port_filter_parses_empty_singles_ranges_and_rejects_invalid() {
+        let all = PortFilter::parse("").unwrap();
         assert!(all.matches(22));
         assert!(all.matches(443));
 
-        let filtered = PortFilter::parse("53, 80, 443, 8080:8082");
+        let filtered = PortFilter::parse("53, 80, 443, 8080:8082").unwrap();
         assert!(filtered.matches(53));
         assert!(filtered.matches(80));
         assert!(filtered.matches(443));
@@ -1000,6 +1062,10 @@ mod tests {
         assert!(!filtered.matches(22));
         assert!(!filtered.matches(8079));
         assert!(!filtered.matches(8083));
+
+        assert!(PortFilter::parse("not-a-port").is_err());
+        assert!(PortFilter::parse("80,8080-8082").is_err());
+        assert!(PortFilter::parse("80:abc").is_err());
     }
 
     #[tokio::test]

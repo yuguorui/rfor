@@ -1,10 +1,11 @@
-//! Route-aware ICMP/ICMPv6 Echo forwarding and error synthesis for macOS `utun`.
+//! Direct ICMP/ICMPv6 Echo passthrough for macOS `utun`.
 //!
-//! `DIRECT` Echo Requests are relayed over shared non-blocking `SOCK_DGRAM`
-//! ICMP/ICMPv6 sockets pinned to the physical egress interface so real replies
-//! flow back through `utun`. Flows hitting a proxy outbound receive an ICMP
-//! Protocol Unreachable / Parameter Problem error immediately without leaking
-//! direct packets, and flows hitting `DROP` receive Administratively Prohibited.
+//! All ICMP/ICMPv6 Echo Requests arriving on `utun` are forwarded directly over
+//! shared non-blocking `SOCK_DGRAM` ICMP/ICMPv6 sockets pinned to the physical
+//! egress interface without evaluating `rules`, matching the ICMP passthrough
+//! behavior of Linux TPROXY, FreeBSD `ipfw`, OpenBSD `pf`, and macOS forwarded
+//! mode. Non-Echo ICMP packets, fragments, and multicast/broadcast traffic are
+//! dropped silently.
 
 use anyhow::{Context, Result};
 use nix::libc;
@@ -16,10 +17,9 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
-use crate::get_settings;
-use crate::rules::{prepare_socket_bypass_mangle_for_addr, IcmpRouteAction};
+use crate::rules::prepare_socket_bypass_mangle_for_addr;
 
 use super::utun_macos;
 
@@ -31,20 +31,10 @@ const IPPROTO_ICMP: libc::c_int = 1;
 const IPPROTO_ICMPV6: libc::c_int = 58;
 
 const ICMP_V4_ECHO_REPLY: u8 = 0;
-const ICMP_V4_DEST_UNREACH: u8 = 3;
-const ICMP_V4_CODE_PROTO_UNREACH: u8 = 2;
-const ICMP_V4_CODE_ADMIN_PROHIBITED: u8 = 13;
 const ICMP_V4_ECHO_REQUEST: u8 = 8;
 
-const ICMP_V6_DEST_UNREACH: u8 = 1;
-const ICMP_V6_CODE_ADMIN_PROHIBITED: u8 = 1;
-const ICMP_V6_PARAM_PROB: u8 = 4;
-const ICMP_V6_CODE_NEXT_HDR: u8 = 1;
 const ICMP_V6_ECHO_REQUEST: u8 = 128;
 const ICMP_V6_ECHO_REPLY: u8 = 129;
-
-const MAX_V4_QUOTED_BYTES: usize = 548; // 20 (IPv4) + 8 (ICMP) + 548 = 576 bytes (RFC 1812)
-const MAX_V6_QUOTED_BYTES: usize = 1232; // 40 (IPv6) + 8 (ICMPv6) + 1232 = 1280 bytes (RFC 4443)
 
 static IPV4_ID_COUNTER: AtomicU16 = AtomicU16::new(1);
 
@@ -65,13 +55,6 @@ pub(crate) struct IcmpEchoRequest {
     pub(crate) id: u16,
     pub(crate) seq: u16,
     pub(crate) payload: Vec<u8>,
-    pub(crate) raw_packet: Vec<u8>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum IcmpErrorKind {
-    ProxyUnsupported,
-    AdminProhibited,
 }
 
 fn is_valid_unicast_v4(addr: Ipv4Addr) -> bool {
@@ -119,7 +102,6 @@ pub(crate) fn parse_echo_request(pkt: &[u8]) -> Option<IcmpEchoRequest> {
                 id: u16::from_be_bytes([icmp[4], icmp[5]]),
                 seq: u16::from_be_bytes([icmp[6], icmp[7]]),
                 payload: icmp[8..].to_vec(),
-                raw_packet: pkt[..total_len].to_vec(),
             })
         }
         6 => {
@@ -147,7 +129,6 @@ pub(crate) fn parse_echo_request(pkt: &[u8]) -> Option<IcmpEchoRequest> {
                 id: u16::from_be_bytes([icmp6[4], icmp6[5]]),
                 seq: u16::from_be_bytes([icmp6[6], icmp6[7]]),
                 payload: icmp6[8..].to_vec(),
-                raw_packet: pkt[..40 + payload_len].to_vec(),
             })
         }
         _ => None,
@@ -289,45 +270,6 @@ pub(crate) fn build_inbound_ipv6_echo_reply(
     let csum = icmpv6_checksum(from, to, &icmp6);
     icmp6[2..4].copy_from_slice(&csum.to_be_bytes());
     build_ipv6_packet(from, to, 64, 58, &icmp6)
-}
-
-/// Synthesize an RFC-compliant ICMP error packet quoting the original Echo Request.
-pub(crate) fn build_icmp_error(req: &IcmpEchoRequest, kind: IcmpErrorKind) -> Vec<u8> {
-    match req.src {
-        IpAddr::V4(orig_src) => {
-            let code = match kind {
-                IcmpErrorKind::ProxyUnsupported => ICMP_V4_CODE_PROTO_UNREACH,
-                IcmpErrorKind::AdminProhibited => ICMP_V4_CODE_ADMIN_PROHIBITED,
-            };
-            let quoted = &req.raw_packet[..req.raw_packet.len().min(MAX_V4_QUOTED_BYTES)];
-            let mut icmp = Vec::with_capacity(8 + quoted.len());
-            icmp.extend_from_slice(&[ICMP_V4_DEST_UNREACH, code, 0, 0, 0, 0, 0, 0]);
-            icmp.extend_from_slice(quoted);
-            let csum = internet_checksum(&icmp);
-            icmp[2..4].copy_from_slice(&csum.to_be_bytes());
-            build_ipv4_packet(utun_macos::UTUN_V4_PEER_ADDR, orig_src, 64, 1, &icmp)
-        }
-        IpAddr::V6(orig_src) => {
-            let (icmp_type, code, rest) = match kind {
-                // Pointer 6 identifies the Next Header field inside the quoted IPv6 header.
-                IcmpErrorKind::ProxyUnsupported => {
-                    (ICMP_V6_PARAM_PROB, ICMP_V6_CODE_NEXT_HDR, 6u32.to_be_bytes())
-                }
-                IcmpErrorKind::AdminProhibited => {
-                    (ICMP_V6_DEST_UNREACH, ICMP_V6_CODE_ADMIN_PROHIBITED, [0u8; 4])
-                }
-            };
-            let quoted = &req.raw_packet[..req.raw_packet.len().min(MAX_V6_QUOTED_BYTES)];
-            let mut icmp6 = Vec::with_capacity(8 + quoted.len());
-            icmp6.extend_from_slice(&[icmp_type, code, 0, 0]);
-            icmp6.extend_from_slice(&rest);
-            icmp6.extend_from_slice(quoted);
-            let src = utun_macos::UTUN_V6_PEER_ADDR;
-            let csum = icmpv6_checksum(src, orig_src, &icmp6);
-            icmp6[2..4].copy_from_slice(&csum.to_be_bytes());
-            build_ipv6_packet(src, orig_src, 64, 58, &icmp6)
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
@@ -527,8 +469,9 @@ async fn open_icmp_socket(is_ipv4: bool) -> Result<AsyncFd<OwnedFd>> {
     unsafe { AsyncFd::register(owned_fd) }.context("failed to register ICMP socket with tokio")
 }
 
-fn sendto_icmp(sock: &AsyncFd<OwnedFd>, dst: IpAddr, payload: &[u8]) {
+async fn sendto_icmp(sock: &AsyncFd<OwnedFd>, dst: IpAddr, payload: &[u8]) {
     let sa = SockAddr::from(SocketAddr::new(dst, 0));
+    let mut retried_writable = false;
     loop {
         let ret = unsafe {
             libc::sendto(
@@ -546,6 +489,18 @@ fn sendto_icmp(sock: &AsyncFd<OwnedFd>, dst: IpAddr, payload: &[u8]) {
         let err = std::io::Error::last_os_error();
         if err.kind() == std::io::ErrorKind::Interrupted {
             continue;
+        }
+        if !retried_writable
+            && (err.kind() == std::io::ErrorKind::WouldBlock
+                || err.raw_os_error() == Some(libc::ENOBUFS))
+        {
+            retried_writable = true;
+            if let Ok(Ok(mut guard)) =
+                tokio::time::timeout(Duration::from_millis(50), sock.writable()).await
+            {
+                guard.clear_ready();
+                continue;
+            }
         }
         warn!("icmp sendto {} failed: {}", dst, err);
         return;
@@ -751,60 +706,30 @@ pub(crate) async fn icmp_worker(
                 let Some(req) = parse_echo_request(&pkt) else {
                     continue;
                 };
-                let action = {
-                    let settings = get_settings().read().await;
-                    settings.routetable.resolve_icmp_action(req.dst)
-                };
-                match action {
-                    Ok(IcmpRouteAction::Direct { outbound }) => {
-                        let (proxy_id, is_new) =
-                            nat.get_or_insert(req.src, req.dst, req.id, Instant::now());
-                        if is_new {
-                            info!("icmp relay: {} -> {} -> Outbound({})", req.src, req.dst, outbound);
+                let (proxy_id, _) = nat.get_or_insert(req.src, req.dst, req.id, Instant::now());
+                debug!("icmp passthrough: {} -> {}", req.src, req.dst);
+                match req.dst {
+                    IpAddr::V4(_) => {
+                        if let Some(ref sock) = v4_sock {
+                            let out = build_outbound_icmpv4_echo(proxy_id, req.seq, &req.payload);
+                            sendto_icmp(sock, req.dst, &out).await;
                         } else {
-                            debug!("icmp relay: {} -> {} -> Outbound({})", req.src, req.dst, outbound);
-                        }
-                        match req.dst {
-                            IpAddr::V4(_) => {
-                                if let Some(ref sock) = v4_sock {
-                                    let out = build_outbound_icmpv4_echo(proxy_id, req.seq, &req.payload);
-                                    sendto_icmp(sock, req.dst, &out);
-                                } else {
-                                    warn!(
-                                        "icmp relay dropped for {} -> {}: outbound IPv4 ICMP socket unavailable",
-                                        req.src, req.dst
-                                    );
-                                }
-                            }
-                            IpAddr::V6(_) => {
-                                if let Some(ref sock) = v6_sock {
-                                    let out = build_outbound_icmpv6_echo(proxy_id, req.seq, &req.payload);
-                                    sendto_icmp(sock, req.dst, &out);
-                                } else {
-                                    warn!(
-                                        "icmp relay dropped for {} -> {}: outbound IPv6 ICMP socket unavailable",
-                                        req.src, req.dst
-                                    );
-                                }
-                            }
+                            warn!(
+                                "icmp passthrough dropped for {} -> {}: outbound IPv4 ICMP socket unavailable",
+                                req.src, req.dst
+                            );
                         }
                     }
-                    Ok(IcmpRouteAction::Proxy { outbound }) => {
-                        info!(
-                            "icmp: {} -> {} -> Outbound({}) (unsupported by proxy, replying ICMP error)",
-                            req.src, req.dst, outbound
-                        );
-                        let _ = reply_tx.try_send(build_icmp_error(&req, IcmpErrorKind::ProxyUnsupported));
-                    }
-                    Ok(IcmpRouteAction::Drop { outbound }) => {
-                        info!(
-                            "icmp: {} -> {} -> Outbound({}) (replying ICMP administratively prohibited)",
-                            req.src, req.dst, outbound
-                        );
-                        let _ = reply_tx.try_send(build_icmp_error(&req, IcmpErrorKind::AdminProhibited));
-                    }
-                    Err(err) => {
-                        debug!("icmp route resolution failed for {}: {}", req.dst, err);
+                    IpAddr::V6(_) => {
+                        if let Some(ref sock) = v6_sock {
+                            let out = build_outbound_icmpv6_echo(proxy_id, req.seq, &req.payload);
+                            sendto_icmp(sock, req.dst, &out).await;
+                        } else {
+                            warn!(
+                                "icmp passthrough dropped for {} -> {}: outbound IPv6 ICMP socket unavailable",
+                                req.src, req.dst
+                            );
+                        }
                     }
                 }
             }
@@ -899,7 +824,6 @@ mod tests {
         assert_eq!(parsed.id, 0x1234);
         assert_eq!(parsed.seq, 7);
         assert_eq!(parsed.payload, b"ping4");
-        assert_eq!(parsed.raw_packet.len(), 24 + icmp_echo.len());
 
         let v6_src = Ipv6Addr::new(0xfd72, 0x666f, 0x7200, 0, 0, 0, 0, 1);
         let v6_dst = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
@@ -954,9 +878,9 @@ mod tests {
         ))
         .is_none());
 
-        // Non-echo ICMPv4 (Type 3 error)
+        // Non-echo ICMPv4 (Type 3 Destination Unreachable)
         let mut err_icmp = echo.clone();
-        err_icmp[0] = ICMP_V4_DEST_UNREACH;
+        err_icmp[0] = 3;
         assert!(parse_echo_request(&build_test_ipv4_icmp(v4_src, v4_dst, 5, 0, 1, &err_icmp)).is_none());
 
         // Truncated IPv4
@@ -982,67 +906,6 @@ mod tests {
             &reply6
         ))
         .is_none());
-    }
-
-    #[test]
-    fn build_icmp_errors_verify_rfc_headers_checksums_and_quote_caps() {
-        let v4_src = Ipv4Addr::new(198, 19, 254, 1);
-        let v4_dst = Ipv4Addr::new(203, 0, 113, 10);
-        let big_payload = vec![0x5a; 800];
-        let v4_raw = build_test_ipv4_icmp(
-            v4_src,
-            v4_dst,
-            5,
-            0,
-            1,
-            &build_outbound_icmpv4_echo(0x1234, 2, &big_payload),
-        );
-        let req4 = parse_echo_request(&v4_raw).unwrap();
-
-        let err_proxy = build_icmp_error(&req4, IcmpErrorKind::ProxyUnsupported);
-        assert_eq!(err_proxy.len(), 20 + 8 + MAX_V4_QUOTED_BYTES);
-        assert_eq!(internet_checksum(&err_proxy[..20]), 0);
-        assert_eq!(internet_checksum(&err_proxy[20..]), 0);
-        assert_eq!(&err_proxy[12..16], &utun_macos::UTUN_V4_PEER_ADDR.octets());
-        assert_eq!(&err_proxy[16..20], &v4_src.octets());
-        assert_eq!(err_proxy[20], ICMP_V4_DEST_UNREACH);
-        assert_eq!(err_proxy[21], ICMP_V4_CODE_PROTO_UNREACH);
-
-        let err_drop = build_icmp_error(&req4, IcmpErrorKind::AdminProhibited);
-        assert_eq!(err_drop[20], ICMP_V4_DEST_UNREACH);
-        assert_eq!(err_drop[21], ICMP_V4_CODE_ADMIN_PROHIBITED);
-        assert_eq!(internet_checksum(&err_drop[20..]), 0);
-
-        let v6_src = Ipv6Addr::new(0xfd72, 0x666f, 0x7200, 0, 0, 0, 0, 1);
-        let v6_dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 10);
-        let v6_raw = build_test_ipv6_icmp(
-            v6_src,
-            v6_dst,
-            58,
-            &build_icmp_echo(ICMP_V6_ECHO_REQUEST, 0x2222, 3, &vec![0x77; 1500], false),
-        );
-        let req6 = parse_echo_request(&v6_raw).unwrap();
-
-        let err6_proxy = build_icmp_error(&req6, IcmpErrorKind::ProxyUnsupported);
-        assert_eq!(err6_proxy.len(), 40 + 8 + MAX_V6_QUOTED_BYTES);
-        assert_eq!(err6_proxy[6], 58);
-        assert_eq!(&err6_proxy[8..24], &utun_macos::UTUN_V6_PEER_ADDR.octets());
-        assert_eq!(&err6_proxy[24..40], &v6_src.octets());
-        assert_eq!(err6_proxy[40], ICMP_V6_PARAM_PROB);
-        assert_eq!(err6_proxy[41], ICMP_V6_CODE_NEXT_HDR);
-        assert_eq!(u32::from_be_bytes(err6_proxy[44..48].try_into().unwrap()), 6);
-        assert_eq!(
-            icmpv6_checksum(utun_macos::UTUN_V6_PEER_ADDR, v6_src, &err6_proxy[40..]),
-            0
-        );
-
-        let err6_drop = build_icmp_error(&req6, IcmpErrorKind::AdminProhibited);
-        assert_eq!(err6_drop[40], ICMP_V6_DEST_UNREACH);
-        assert_eq!(err6_drop[41], ICMP_V6_CODE_ADMIN_PROHIBITED);
-        assert_eq!(
-            icmpv6_checksum(utun_macos::UTUN_V6_PEER_ADDR, v6_src, &err6_drop[40..]),
-            0
-        );
     }
 
     #[test]

@@ -89,9 +89,9 @@ rules:
 | `mode` | `manual` | `auto` / `tproxy` (selects native OS backend), `redirect` (Linux), `ipfw` (FreeBSD), `pf` (OpenBSD), `utun` / `tun` (macOS), or `manual`. |
 | `local-traffic` | `false` | Also intercept connections originating from the host itself (unsupported on OpenBSD). |
 | `ports` | `[]` | Ports or `"start-end"` ranges to intercept (for example `[53, 80, 443, "8000-8080"]`). |
-| `bypass-cidrs` | `[]` | Extra IPv4/IPv6 CIDRs or bare IPs excluded from interception across all auto backends, additive to built-in private/reserved ranges. `/0` is always rejected; `/1` is rejected in macOS `local-traffic: true` mode. |
+| `bypass-cidrs` | `[]` | Extra IPv4/IPv6 CIDRs or bare IPs excluded from interception across all auto backends, additive to built-in private/reserved ranges. `/0` is always rejected. |
 
-Platform-specific `traffic-intercept` options (`proxy-mark`, `direct-mark`, `tproxy-proxy-chain`, `tproxy-mark-chain`, `rule-table`, `ipfw-rule-base`, `utun-name`, `egress-interface`) are documented in the [Platform Guides](platforms.md).
+Platform-specific `traffic-intercept` options (`proxy-mark`, `direct-mark`, `tproxy-proxy-chain`, `tproxy-mark-chain`, `rule-table`, `ipfw-rule-base`, `utun-name`, `egress-interface`, `utun-tcp-buffer-size`) are documented in the [Platform Guides](platforms.md).
 
 ## Outbounds
 

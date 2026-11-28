@@ -21,6 +21,9 @@ const DEFAULT_IPTABLES_PROXY_CHAIN_NAME: &str = "rfor-proxy";
 const DEFAULT_IPTABLES_MARK_CHAIN_NAME: &str = "rfor-mark";
 const DEFAULT_IPRULE_TABLE: u8 = 0x42;
 const DEFAULT_IPFW_RULE_BASE: u16 = 64000;
+pub const DEFAULT_UTUN_TCP_BUFFER_SIZE: usize = 256 * 1024;
+const MIN_UTUN_TCP_BUFFER_SIZE: usize = 16 * 1024;
+const MAX_UTUN_TCP_BUFFER_SIZE: usize = 4 * 1024 * 1024;
 
 /// A simple but fast traffic forwarder with routing.
 #[derive(Parser, Debug)]
@@ -73,6 +76,7 @@ pub enum InterceptMode {
         utun_name: Option<String>,
         egress_interface: Option<String>,
         proxy_chain: String,
+        tcp_buffer_size: usize,
     },
     MANUAL,
 }
@@ -355,30 +359,6 @@ fn validate_settings(settings: &Settings) -> Result<(), ConfigError> {
         ));
     }
 
-    if matches!(
-        settings.intercept_mode,
-        InterceptMode::UTUN {
-            local_traffic: true,
-            ..
-        }
-    ) {
-        for cidr in settings
-            .bypass_cidrs
-            .v4
-            .iter()
-            .chain(settings.bypass_cidrs.v6.iter())
-        {
-            if let Ok(net) = cidr.parse::<IpNet>() {
-                if net.prefix_len() < 2 {
-                    return Err(ConfigError::Message(format!(
-                        "bypass-cidrs entry '{}' with prefix length < 2 conflicts with macOS utun split-default routes",
-                        cidr
-                    )));
-                }
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -596,12 +576,21 @@ fn parse_intercept_mode(s: &Config) -> Result<InterceptMode, ConfigError> {
                     .and_then(|v| v.clone().into_string().ok())
                     .and_then(non_empty_trimmed)
                     .or_else(|| parse_egress_interface(s));
+                let tcp_buffer_size = table
+                    .get("utun-tcp-buffer-size")
+                    .and_then(|v| v.clone().into_int().ok())
+                    .map(|v| {
+                        (v.max(0) as usize)
+                            .clamp(MIN_UTUN_TCP_BUFFER_SIZE, MAX_UTUN_TCP_BUFFER_SIZE)
+                    })
+                    .unwrap_or(DEFAULT_UTUN_TCP_BUFFER_SIZE);
                 return Ok(InterceptMode::UTUN {
                     local_traffic: capture_local_traffic,
                     ports: ports.unwrap_or_default(),
                     utun_name,
                     egress_interface,
                     proxy_chain,
+                    tcp_buffer_size,
                 });
             }
 
@@ -1019,7 +1008,7 @@ mod tests {
     fn macos_intercept_mode_parses_utun_and_rejects_unsupported() {
         for mode in ["auto", "tproxy", "utun", "tun"] {
             let cfg = parse_config_yaml(&format!(
-                "traffic-intercept:\n  mode: {mode}\n  local-traffic: true\n  ports: [80, 443, \"8080-8082\"]\n  utun-name: utun9\n  egress-interface: en0\n  tproxy-proxy-chain: rfor-mac\n"
+                "traffic-intercept:\n  mode: {mode}\n  local-traffic: true\n  ports: [80, 443, \"8080-8082\"]\n  utun-name: utun9\n  egress-interface: en0\n  tproxy-proxy-chain: rfor-mac\n  utun-tcp-buffer-size: 524288\n"
             ));
             match parse_intercept_mode(&cfg).unwrap() {
                 InterceptMode::UTUN {
@@ -1028,12 +1017,14 @@ mod tests {
                     utun_name,
                     egress_interface,
                     proxy_chain,
+                    tcp_buffer_size,
                 } => {
                     assert!(local_traffic);
                     assert_eq!(ports, "80,443,8080:8082");
                     assert_eq!(utun_name.as_deref(), Some("utun9"));
                     assert_eq!(egress_interface.as_deref(), Some("en0"));
                     assert_eq!(proxy_chain, "rfor-mac");
+                    assert_eq!(tcp_buffer_size, 524_288);
                 }
                 _ => panic!("expected UTUN variant for mode {mode}"),
             }
@@ -1071,6 +1062,7 @@ mod tests {
                 utun_name: None,
                 egress_interface: None,
                 proxy_chain: "rfor-proxy".to_string(),
+                tcp_buffer_size: DEFAULT_UTUN_TCP_BUFFER_SIZE,
             },
             bypass_cidrs: BypassCidrs::default(),
             egress_interface: None,
@@ -1142,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_settings_rejects_slash_one_bypass_only_for_utun_local_traffic() {
+    fn validate_settings_allows_slash_one_bypass_for_utun_modes() {
         let make_settings = |local_traffic: bool, bypass_cidrs: BypassCidrs| Settings {
             debug: false,
             pprof: None,
@@ -1157,6 +1149,7 @@ mod tests {
                 utun_name: None,
                 egress_interface: None,
                 proxy_chain: "rfor-proxy".to_string(),
+                tcp_buffer_size: DEFAULT_UTUN_TCP_BUFFER_SIZE,
             },
             bypass_cidrs,
             egress_interface: None,
@@ -1174,19 +1167,10 @@ mod tests {
             true,
             BypassCidrs {
                 v4: vec!["0.0.0.0/1".to_string()],
-                v6: Vec::new(),
-            }
-        ))
-        .is_err());
-
-        assert!(validate_settings(&make_settings(
-            true,
-            BypassCidrs {
-                v4: Vec::new(),
                 v6: vec!["::/1".to_string()],
             }
         ))
-        .is_err());
+        .is_ok());
 
         assert!(validate_settings(&make_settings(
             false,

@@ -274,8 +274,7 @@ outbounds:
     url: drop://0.0.0.0
 rules:
   - DEFAULT,,DIRECT
-  - IP-CIDR,203.0.113.10/32,PROXY
-  - IP-CIDR,203.0.113.20/32,DROP
+  - IP-CIDR,1.0.0.1/32,DROP
   - DOMAIN,one.one.one.one,PROXY
   - DOMAIN,quic-v1.test,PROXY
   - DOMAIN,quic-v2.test,PROXY
@@ -350,25 +349,34 @@ stop_and_verify_clean() {
 start_rfor || fail "rfor utun failed to start"
 pass "macOS utun local-traffic mode active"
 
-# 1a. bypass-cidrs IPv4/IPv6 bypass routes and kernel-level bypass
+# 1a. All-utun routing + userspace bypass-cidrs (no kernel bypass routes installed)
 ROUTE_BYPASS_HOST_IF=$(route -n get 1.0.0.1 2>/dev/null | awk '/interface:/ {print $2; exit}')
-[ "$ROUTE_BYPASS_HOST_IF" = "$EGRESS_IF" ] || fail "expected bypassed host 1.0.0.1 via $EGRESS_IF, got '$ROUTE_BYPASS_HOST_IF'"
+case "$ROUTE_BYPASS_HOST_IF" in
+    utun*) ;;
+    *) fail "expected 1.0.0.1 to route into utun (userspace bypass, no kernel bypass route), got '$ROUTE_BYPASS_HOST_IF'" ;;
+esac
 ROUTE_BYPASS_NET_IF=$(route -n get 30.0.0.1 2>/dev/null | awk '/interface:/ {print $2; exit}')
-[ "$ROUTE_BYPASS_NET_IF" = "$EGRESS_IF" ] || fail "expected bypassed CIDR 30.0.0.0/8 via $EGRESS_IF, got '$ROUTE_BYPASS_NET_IF'"
+case "$ROUTE_BYPASS_NET_IF" in
+    utun*) ;;
+    *) fail "expected 30.0.0.1 to route into utun (no kernel bypass route), got '$ROUTE_BYPASS_NET_IF'" ;;
+esac
 BYPASS_HTTPS_CODE=$(curl -4 -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' https://1.0.0.1/) || BYPASS_HTTPS_CODE="000"
 case "$BYPASS_HTTPS_CODE" in
     2*|3*) ;;
-    *) fail "bypass-cidrs HTTPS to 1.0.0.1 returned $BYPASS_HTTPS_CODE" ;;
+    *) fail "userspace bypass-cidrs HTTPS to 1.0.0.1 (rule=DROP) returned $BYPASS_HTTPS_CODE" ;;
 esac
-if grep -q '1\.0\.0\.1:443' "$LOG"; then
-    fail "bypassed host 1.0.0.1:443 unexpectedly entered rfor"
+if grep -q '1\.0\.0\.1:443.*-> Outbound(' "$LOG"; then
+    fail "bypassed host 1.0.0.1:443 unexpectedly evaluated RouteTable"
 fi
-if route -n get -inet6 default >/dev/null 2>&1; then
-    V6_EGRESS_IF=$(route -n get -inet6 default 2>/dev/null | awk '/interface:/ {print $2; exit}')
-    ROUTE_BYPASS_V6_IF=$(route -n get -inet6 2001:db8:cafe::1 2>/dev/null | awk '/interface:/ {print $2; exit}')
-    [ "$ROUTE_BYPASS_V6_IF" = "$V6_EGRESS_IF" ] || fail "expected bypassed IPv6 CIDR 2001:db8:cafe::/48 via $V6_EGRESS_IF, got '$ROUTE_BYPASS_V6_IF'"
+"$PYTHON_BIN" "$DNS_HELPER" check 1.0.0.1 "$DNS_NAME" 0 >/dev/null || fail "userspace bypass-cidrs UDP DNS to 1.0.0.1 (rule=DROP) failed"
+if grep -q '1\.0\.0\.1:53.*-> Outbound(' "$LOG"; then
+    fail "bypassed UDP 1.0.0.1:53 unexpectedly evaluated RouteTable"
 fi
-pass "bypass-cidrs (v4/v6) bypassed utun cleanly ($BYPASS_HTTPS_CODE)"
+BYPASS_PING_OUT=$(ping -n -c 2 -t 4 1.0.0.1 2>&1) || fail "userspace bypass-cidrs ICMP ping to 1.0.0.1 (rule=DROP) failed: $BYPASS_PING_OUT"
+if grep -q '1\.0\.0\.1 -> Outbound(' "$LOG"; then
+    fail "bypassed ICMP 1.0.0.1 unexpectedly evaluated RouteTable"
+fi
+pass "userspace bypass-cidrs bypassed RouteTable for TCP/UDP/ICMP with zero kernel bypass routes ($BYPASS_HTTPS_CODE)"
 
 # 1. Sequential & concurrent HTTPS to 1.1.1.1 -> Outbound(DIRECT)
 TCP_LAT="$TMP/tcp.lat"
@@ -422,20 +430,13 @@ pass "DNS query sniffed and relayed via SOCKS5 UDP ASSOCIATE"
 grep -q 'blocked.test:53 (8.8.8.8:53) \[dns\] -> Outbound(DROP)' "$LOG" || fail "DNS routing to DROP not observed"
 pass "DROP outbound answered blocked.test with NXDOMAIN"
 
-# 4a. Route-aware ICMP handling (DIRECT forward, PROXY error, DROP error)
-ping -n -c 2 -t 4 1.1.1.1 >/dev/null || fail "DIRECT ICMP ping to 1.1.1.1 failed"
-grep -q 'icmp relay: .* -> 1\.1\.1\.1 -> Outbound(DIRECT)' "$LOG" || fail "DIRECT ICMP log missing"
-pass "DIRECT ICMP Echo forwarded via physical egress interface"
-
-PING_PROXY_OUT=$(ping -n -c 1 -t 2 203.0.113.10 2>&1 || true)
-printf '%s\n' "$PING_PROXY_OUT" | grep -Eqi 'Protocol|198\.19\.254\.2' || fail "PROXY ICMP did not return Protocol Unreachable: $PING_PROXY_OUT"
-grep -q 'icmp: .* -> 203\.0\.113\.10 -> Outbound(PROXY)' "$LOG" || fail "PROXY ICMP log missing"
-pass "PROXY ICMP returned Protocol Unreachable without leaking direct traffic"
-
-PING_DROP_OUT=$(ping -n -c 1 -t 2 203.0.113.20 2>&1 || true)
-printf '%s\n' "$PING_DROP_OUT" | grep -qi 'prohibited' || fail "DROP ICMP did not return Administratively Prohibited: $PING_DROP_OUT"
-grep -q 'icmp: .* -> 203\.0\.113\.20 -> Outbound(DROP)' "$LOG" || fail "DROP ICMP log missing"
-pass "DROP ICMP returned Administratively Prohibited"
+# 4a. Direct ICMP passthrough (bypasses RouteTable regardless of rules)
+ping -n -c 2 -t 4 1.1.1.1 >/dev/null || fail "ICMP passthrough ping to 1.1.1.1 failed"
+ping -n -c 2 -t 4 1.0.0.1 >/dev/null || fail "ICMP passthrough ping to 1.0.0.1 (rule=DROP) failed"
+if grep -q 'icmp.*Outbound(' "$LOG"; then
+    fail "ICMP unexpectedly evaluated RouteTable"
+fi
+pass "ICMP Echo passed through directly via physical egress interface without evaluating rules"
 
 # 5. QUIC v1 & v2 SNI sniffing
 if [ -n "$QUIC_SNI_PY" ] && "$PYTHON_BIN" -c "import cryptography" >/dev/null 2>&1; then
@@ -601,18 +602,14 @@ start_offline_rfor() {
 }
 
 wait_for_routes_active() {
-    local expect_gw="$1"
-    local expect_if="$2"
     local k=0
     while [ "$k" -lt 32 ]; do
-        local r_if scoped_gw
-        r_if=$(route -n get 1.0.0.0 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)
-        scoped_gw=$(route -n get -ifscope "$expect_if" default 2>/dev/null | awk '/gateway:/ {print $2; exit}' || true)
-        case "$r_if" in
-            utun*)
-                if [ "$scoped_gw" = "$expect_gw" ]; then
-                    return 0
-                fi
+        local r_lo r_hi
+        r_lo=$(route -n get 1.0.0.0 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)
+        r_hi=$(route -n get 128.0.0.1 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)
+        case "$r_lo:$r_hi" in
+            utun*:utun*)
+                return 0
                 ;;
         esac
         sleep 0.25
@@ -660,15 +657,18 @@ check_low_cpu "$PID" "offline idle (egress-interface)"
 pass "offline startup (egress-interface) deferred split-default routes and stayed low-CPU"
 
 route -n add default "$ORIG_GW" >/dev/null || fail "failed to restore default route $ORIG_GW"
-wait_for_routes_active "$ORIG_GW" "$ORIG_EGRESS_IF" || fail "rfor did not reconcile routes after network recovery"
+wait_for_routes_active || fail "rfor did not reconcile routes after network recovery"
 RECOVER_MARK=$(wc -l <"$LOG" | tr -d ' ')
 
-RECOVER_BYPASS_IF=$(route -n get 1.0.0.1 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)
-[ "$RECOVER_BYPASS_IF" = "$ORIG_EGRESS_IF" ] || fail "expected recovered bypass route 1.0.0.1 via $ORIG_EGRESS_IF, got '$RECOVER_BYPASS_IF'"
 RECOVER_CODE=$(curl -4 -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$TCP_URL") || RECOVER_CODE="000"
 case "$RECOVER_CODE" in
     2*|3*) ;;
     *) fail "DIRECT HTTPS through utun failed after network recovery ($RECOVER_CODE)" ;;
+esac
+RECOVER_BYPASS_CODE=$(curl -4 -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' https://1.0.0.1/) || RECOVER_BYPASS_CODE="000"
+case "$RECOVER_BYPASS_CODE" in
+    2*|3*) ;;
+    *) fail "userspace bypass HTTPS to 1.0.0.1 failed after network recovery ($RECOVER_BYPASS_CODE)" ;;
 esac
 RECOVER_PROXY_CODE=$(curl -4 --resolve one.one.one.one:443:1.1.1.1 -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' https://one.one.one.one/) || RECOVER_PROXY_CODE="000"
 case "$RECOVER_PROXY_CODE" in
@@ -678,7 +678,7 @@ esac
 "$PYTHON_BIN" "$DNS_HELPER" check "$DNS_SERVER" "$DNS_NAME" 0 >/dev/null || fail "DIRECT UDP DNS failed after network recovery"
 RECOVER_PING_OUT=$(ping -n -c 2 -t 4 1.1.1.1 2>&1) || fail "DIRECT ICMP failed after network recovery: $RECOVER_PING_OUT"
 assert_no_unreachable_since "$RECOVER_MARK" "offline recovery"
-pass "network recovery installed bypass/scoped routes and restored DIRECT TCP/UDP/ICMP + PROXY TCP ($RECOVER_CODE/$RECOVER_PROXY_CODE)"
+pass "network recovery installed utun split-default routes and restored DIRECT/BYPASS TCP/UDP/ICMP + PROXY TCP ($RECOVER_CODE/$RECOVER_BYPASS_CODE/$RECOVER_PROXY_CODE)"
 
 # 9b. Running online -> disconnect -> auto withdraw + close UDP sessions + low CPU -> reconnect -> auto recover
 "$PYTHON_BIN" - <<'PY'
@@ -714,7 +714,7 @@ check_low_cpu "$PID" "post-disconnect idle"
 pass "disconnect withdrew split-default routes, closed UDP sessions, and kept CPU low"
 
 route -n add default "$ORIG_GW" >/dev/null || fail "failed to restore default route after disconnect"
-wait_for_routes_active "$ORIG_GW" "$ORIG_EGRESS_IF" || fail "rfor did not re-install routes after reconnect"
+wait_for_routes_active || fail "rfor did not re-install routes after reconnect"
 RECONNECT_MARK=$(wc -l <"$LOG" | tr -d ' ')
 RECOVER2_CODE=$(curl -4 -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$TCP_URL") || RECOVER2_CODE="000"
 case "$RECOVER2_CODE" in
@@ -743,7 +743,7 @@ check_low_cpu "$PID" "offline idle (auto-detect)"
 pass "offline startup (auto-detect) deferred split-default routes and stayed low-CPU"
 
 route -n add default "$ORIG_GW" >/dev/null || fail "failed to restore default route for auto-detect recovery"
-wait_for_routes_active "$ORIG_GW" "$ORIG_EGRESS_IF" || fail "rfor (auto-detect) did not reconcile routes after recovery"
+wait_for_routes_active || fail "rfor (auto-detect) did not reconcile routes after recovery"
 AUTO_RECOVER_CODE=$(curl -4 -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$TCP_URL") || AUTO_RECOVER_CODE="000"
 case "$AUTO_RECOVER_CODE" in
     2*|3*) ;;
@@ -752,6 +752,43 @@ esac
 pass "offline startup (auto-detect) recovered routes and HTTPS cleanly ($AUTO_RECOVER_CODE)"
 
 stop_and_verify_clean 1
+
+# 9d. kill -9 leaves zero bypass routes & zero state files, fails open immediately, and restarts idempotently
+start_rfor "$OFFLINE_CONF" "rfor=debug" || fail "rfor failed to start for 9d kill -9 test"
+if ls /var/run/rfor-utun-*.yaml >/dev/null 2>&1; then
+    fail "unexpected state file created in /var/run/rfor-utun-*.yaml"
+fi
+
+kill -9 "$PID"
+wait "$PID" 2>/dev/null || true
+PID=""
+wait_for_routes_withdrawn || fail "split-default routes did not clear automatically after kill -9"
+if netstat -rn -f inet | awk '{print $1}' | grep -Eq '^(1\.0\.0\.1|10|172\.16/12|192\.168|100\.64/10)$'; then
+    fail "unexpected kernel bypass route found after kill -9"
+fi
+FAILOPEN_CODE=$(curl -4 -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$TCP_URL") || FAILOPEN_CODE="000"
+case "$FAILOPEN_CODE" in
+    2*|3*) ;;
+    *) fail "fail-open HTTPS failed after kill -9 ($FAILOPEN_CODE)" ;;
+esac
+
+# Simulate a network/gateway change after crash by injecting a stale scoped default,
+# then verify restart idempotently replaces it via PF_ROUTE without any state file.
+DUMMY_GW=$(printf '%s\n' "$ORIG_GW" | awk -F. '{last=($4==254?253:254); printf "%s.%s.%s.%d\n", $1,$2,$3,last}')
+route -n delete -inet -ifscope "$ORIG_EGRESS_IF" default "$ORIG_GW" >/dev/null 2>&1 || true
+route -n add -inet -ifscope "$ORIG_EGRESS_IF" default "$DUMMY_GW" >/dev/null || fail "failed to inject stale scoped default $DUMMY_GW"
+
+start_rfor "$OFFLINE_CONF" "rfor=debug" || fail "rfor failed to restart idempotently after kill -9"
+REPAIRED_SCOPED_GW=$(route -n get -ifscope "$ORIG_EGRESS_IF" default 2>/dev/null | awk '/gateway:/ {print $2; exit}' || true)
+[ "$REPAIRED_SCOPED_GW" = "$ORIG_GW" ] || fail "expected stale scoped default $DUMMY_GW replaced with $ORIG_GW, got '$REPAIRED_SCOPED_GW'"
+CRASH_RECOVER_CODE=$(curl -4 -sS --noproxy '*' --max-time 10 -o /dev/null -w '%{http_code}' "$TCP_URL") || CRASH_RECOVER_CODE="000"
+case "$CRASH_RECOVER_CODE" in
+    2*|3*) ;;
+    *) fail "HTTPS through utun failed after kill -9 restart ($CRASH_RECOVER_CODE)" ;;
+esac
+stop_and_verify_clean 1
+pass "kill -9 left zero bypass routes/state files, failed open ($FAILOPEN_CODE), and idempotently replaced stale scoped default on restart ($CRASH_RECOVER_CODE)"
+
 ORIG_GW=""
 pass "offline-recovery lifecycle cleaned up to baseline"
 
