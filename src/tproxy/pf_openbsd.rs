@@ -158,6 +158,11 @@ fn render_rules(
     source_v6: &[String],
     bypass_cidrs: &BypassCidrs,
 ) -> Result<String> {
+    if tproxy_port == 0 {
+        return Err(anyhow!(
+            "tproxy-listen port must not be 0 in OpenBSD pf mode"
+        ));
+    }
     validate_ports(ports)?;
 
     let v4 = bypass_cidrs.merged_v4(RESERVED_V4, local_v4);
@@ -186,32 +191,34 @@ fn render_rules(
         ]
     };
 
-    // Only configured bind_range sources and intercepted ports get
-    // divert-reply rules. Non-intercepted ports must keep normal forwarding;
-    // otherwise a broad bind_range would capture unrelated direct flows such
-    // as PT peer traffic. There is no catch-all non-local source rule: a
-    // packet with an unrelated spoofed source must not be admitted here.
+    // Only configured bind_range sources, non-bypassed destinations, and
+    // intercepted ports get divert-reply rules. Non-intercepted ports and
+    // bypassed/private destinations (<rfor_np4>/<rfor_np6>) are forwarded
+    // directly by the kernel without a local rfor socket; matching them with
+    // divert-reply would hijack return packets to local delivery and break
+    // bypassed/private forwarding. There is no catch-all non-local source
+    // rule: a packet with an unrelated spoofed source must not be admitted here.
     if !source_v4.is_empty() {
         writeln!(
             rules,
-            "pass out quick inet proto tcp from <rfor_src4> to any port {port_set} divert-reply"
+            "pass out quick inet proto tcp from <rfor_src4> to ! <rfor_np4> port {port_set} divert-reply"
         )?;
         if udp_enable {
             writeln!(
                 rules,
-                "pass out quick inet proto udp from <rfor_src4> to any port {port_set} divert-reply"
+                "pass out quick inet proto udp from <rfor_src4> to ! <rfor_np4> port {port_set} divert-reply"
             )?;
         }
     }
     if !disable_ipv6 && !source_v6.is_empty() {
         writeln!(
             rules,
-            "pass out quick inet6 proto tcp from <rfor_src6> to any port {port_set} divert-reply"
+            "pass out quick inet6 proto tcp from <rfor_src6> to ! <rfor_np6> port {port_set} divert-reply"
         )?;
         if udp_enable {
             writeln!(
                 rules,
-                "pass out quick inet6 proto udp from <rfor_src6> to any port {port_set} divert-reply"
+                "pass out quick inet6 proto udp from <rfor_src6> to ! <rfor_np6> port {port_set} divert-reply"
             )?;
         }
     }
@@ -357,7 +364,7 @@ pub async fn setup(
 }
 
 pub async fn cleanup(chain: &str, tproxy_port: u16) -> Result<()> {
-    if crate::utils::geteuid() != 0 {
+    if crate::utils::geteuid() != 0 || tproxy_port == 0 {
         return Ok(());
     }
     let _ = flush_anchor(&anchor_name(chain, tproxy_port));
@@ -368,110 +375,73 @@ pub async fn cleanup(chain: &str, tproxy_port: u16) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn test_rules(
-        disable_ipv6: bool,
-        udp_enable: bool,
-        source_v4: &[String],
-        source_v6: &[String],
-    ) -> String {
-        render_rules(
-            15080,
-            "80,443,8080:8082",
-            disable_ipv6,
-            udp_enable,
-            &["192.0.2.10/32".to_owned()],
-            &["2001:db8::1/128".to_owned()],
-            source_v4,
-            source_v6,
-            &BypassCidrs::default(),
-        )
-        .unwrap()
-    }
-
     #[test]
-    fn bypass_cidrs_are_merged_into_pf_tables() {
+    fn renders_dual_stack_pf_rules_with_bypass_and_scoped_divert_reply() {
+        let ranges = vec![
+            "::ffff:192.0.2.0/120".parse().unwrap(),
+            "2001:db8::/32".parse().unwrap(),
+        ];
+        let (src4, src6) = source_tables(&ranges);
+        assert_eq!(src4, vec!["192.0.2.0/24"]);
+        assert_eq!(src6, vec!["2001:db8::/32"]);
+
         let bypass = BypassCidrs {
             v4: vec!["30.0.0.0/8".to_owned()],
             v6: vec!["2001:db8:cafe::/48".to_owned()],
         };
         let rules = render_rules(
             15080,
-            "80,443",
+            "80,443,8080:8082",
             false,
             true,
             &["192.0.2.10/32".to_owned()],
             &["2001:db8::1/128".to_owned()],
-            &[],
-            &[],
+            &src4,
+            &src6,
             &bypass,
         )
         .unwrap();
-        assert!(rules.contains("table <rfor_np4> {"));
-        assert!(rules.contains("30.0.0.0/8"));
-        assert!(rules.contains("table <rfor_np6> {"));
-        assert!(rules.contains("2001:db8:cafe::/48"));
-    }
 
-    #[test]
-    fn anchor_names_are_bounded_and_safe() {
-        assert_eq!(anchor_name("rfor-proxy", 15080), "rfor/15080_rforproxy");
-        assert!(anchor_name(&"x".repeat(200), 65535).len() < 64);
-    }
-
-    #[test]
-    fn mapped_bind_ranges_become_ipv4_source_rules() {
-        let ranges = vec![
-            "::ffff:192.0.2.0/120".parse().unwrap(),
-            "2001:db8::/32".parse().unwrap(),
-        ];
-        let (v4, v6) = source_tables(&ranges);
-        assert_eq!(v4, vec!["192.0.2.0/24"]);
-        assert_eq!(v6, vec!["2001:db8::/32"]);
-    }
-
-    #[test]
-    fn rules_scope_divert_reply_to_configured_sources() {
-        let rules = test_rules(
-            false,
-            true,
-            &["192.0.2.0/24".to_owned()],
-            &["2001:db8::/32".to_owned()],
-        );
-        assert!(rules.contains("table <rfor_src4> { 192.0.2.0/24 }"));
-        assert!(rules.contains("table <rfor_src6> { 2001:db8::/32 }"));
-        assert!(rules.contains(
-            "from <rfor_src4> to any port { 80,443,8080:8082 } divert-reply"
-        ));
-        assert!(rules.contains(
-            "from <rfor_src6> to any port { 80,443,8080:8082 } divert-reply"
-        ));
-        assert!(!rules.contains("from <rfor_src4> to any divert-reply"));
-        assert!(!rules.contains("from <rfor_src6> to any divert-reply"));
-        assert!(!rules.contains("from ! <rfor_np4> to any divert-reply"));
-        assert!(!rules.contains("route-to"));
-    }
-
-    #[test]
-    fn rules_include_both_families_and_protocols() {
-        let rules = test_rules(false, true, &[], &[]);
-        assert!(rules.contains("table <rfor_np4>"));
-        assert!(rules.contains("table <rfor_np6>"));
+        assert!(rules.contains("30.0.0.0/8") && rules.contains("2001:db8:cafe::/48"));
         assert!(rules.contains("divert-to 127.0.0.1 port 15080"));
         assert!(rules.contains("divert-to ::1 port 15080"));
+        assert!(rules.contains("from <rfor_src4> to ! <rfor_np4> port { 80,443,8080:8082 } divert-reply"));
+        assert!(rules.contains("from <rfor_src6> to ! <rfor_np6> port { 80,443,8080:8082 } divert-reply"));
+        assert!(!rules.contains("to any divert-reply") && !rules.contains("route-to"));
     }
 
     #[test]
-    fn disabled_families_and_udp_are_omitted() {
-        let rules = test_rules(true, false, &["192.0.2.0/24".to_owned()], &[]);
-        assert!(!rules.contains("inet6"));
-        assert!(!rules.contains("proto udp"));
-        assert!(!rules.contains("table <rfor_np6>"));
-    }
+    fn omits_disabled_options_and_validates_identifiers() {
+        let v4_tcp_only = render_rules(
+            15080,
+            "80,443",
+            true,
+            false,
+            &["192.0.2.10/32".to_owned()],
+            &["2001:db8::1/128".to_owned()],
+            &["192.0.2.0/24".to_owned()],
+            &[],
+            &BypassCidrs::default(),
+        )
+        .unwrap();
+        assert!(!v4_tcp_only.contains("inet6") && !v4_tcp_only.contains("proto udp"));
 
-    #[test]
-    fn ports_are_validated_before_reaching_pfctl() {
+        assert_eq!(anchor_name("rfor-proxy", 15080), "rfor/15080_rforproxy");
+        assert!(anchor_name(&"x".repeat(200), 65535).len() < 64);
         assert!(validate_ports("80,443,8080:8082").is_ok());
         assert!(validate_ports("80 }\npass all").is_err());
         assert!(validate_ports("").is_err());
+        assert!(render_rules(
+            0,
+            "80,443",
+            false,
+            true,
+            &[],
+            &[],
+            &[],
+            &[],
+            &BypassCidrs::default()
+        )
+        .is_err());
     }
 }

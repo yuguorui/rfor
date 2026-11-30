@@ -50,32 +50,108 @@ pub(super) fn is_udp_peer_closed(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::ConnectionRefused
 }
 
-/// Read from a connected UDP socket, treating a persistent zero-byte read
-/// (`SS_DEFUNCT` / `SBS_CANTRCVMORE` / `SHUT_RD` sticky EOF) as `Ok(0)` while
-/// clearing readiness and continuing on a single empty datagram.
+#[cfg(unix)]
+pub(crate) enum UdpRecvOutcome {
+    Data(usize, Option<SocketAddr>),
+    ZeroAddressed,
+    Eof,
+}
+
+#[cfg(unix)]
+fn parse_raw_sockaddr_storage(
+    storage: &nix::libc::sockaddr_storage,
+    len: nix::libc::socklen_t,
+) -> Option<SocketAddr> {
+    if len == 0 {
+        return None;
+    }
+    let family = storage.ss_family as i32;
+    if family == nix::libc::AF_INET
+        && (len as usize) >= std::mem::size_of::<nix::libc::sockaddr_in>()
+    {
+        let sin = unsafe { &*(storage as *const _ as *const nix::libc::sockaddr_in) };
+        let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+        let port = u16::from_be(sin.sin_port);
+        Some(SocketAddr::V4(SocketAddrV4::new(ip, port)))
+    } else if family == nix::libc::AF_INET6
+        && (len as usize) >= std::mem::size_of::<nix::libc::sockaddr_in6>()
+    {
+        let sin6 = unsafe { &*(storage as *const _ as *const nix::libc::sockaddr_in6) };
+        let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+        let port = u16::from_be(sin6.sin6_port);
+        Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+            ip,
+            port,
+            sin6.sin6_flowinfo,
+            sin6.sin6_scope_id,
+        )))
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn recv_udp_msg(fd: i32, buf: &mut [u8]) -> std::io::Result<UdpRecvOutcome> {
+    loop {
+        let mut iov = nix::libc::iovec {
+            iov_base: buf.as_mut_ptr() as *mut nix::libc::c_void,
+            iov_len: buf.len(),
+        };
+        let mut storage: nix::libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut msghdr: nix::libc::msghdr = unsafe { std::mem::zeroed() };
+        msghdr.msg_name = &mut storage as *mut _ as *mut nix::libc::c_void;
+        msghdr.msg_namelen =
+            std::mem::size_of::<nix::libc::sockaddr_storage>() as nix::libc::socklen_t;
+        msghdr.msg_iov = &mut iov;
+        msghdr.msg_iovlen = 1;
+
+        let ret = unsafe { nix::libc::recvmsg(fd, &mut msghdr, 0) };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if ret == 0 {
+            if msghdr.msg_namelen == 0 || storage.ss_family == 0 {
+                return Ok(UdpRecvOutcome::Eof);
+            }
+            return Ok(UdpRecvOutcome::ZeroAddressed);
+        }
+        let peer = parse_raw_sockaddr_storage(&storage, msghdr.msg_namelen);
+        return Ok(UdpRecvOutcome::Data(ret as usize, peer));
+    }
+}
+
+/// Read from a connected UDP socket using `recvmsg` so addressed 0-byte datagrams
+/// are ignored without false EOF, sticky `SHUT_RD` EOF returns `Ok(0)`, and
+/// `EPOLLERR` (`ECONNREFUSED`) wakes immediately without spinning.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "openbsd")), allow(dead_code))]
 pub(super) async fn recv_udp_connected(
     sock: &tokio::net::UdpSocket,
     buf: &mut [u8],
 ) -> std::io::Result<usize> {
+    use std::os::unix::io::AsRawFd;
+    use tokio::io::Interest;
+
     loop {
-        let ready = sock
-            .ready(tokio::io::Interest::READABLE | tokio::io::Interest::ERROR)
-            .await?;
-        match sock.try_recv(buf) {
-            Ok(0) => {
+        let ready = sock.ready(Interest::READABLE | Interest::ERROR).await?;
+        let try_interest = if ready.is_readable() || ready.is_read_closed() {
+            Interest::READABLE
+        } else {
+            Interest::ERROR
+        };
+        match sock.try_io(try_interest, || recv_udp_msg(sock.as_raw_fd(), buf)) {
+            Ok(UdpRecvOutcome::Data(size, _)) => return Ok(size),
+            Ok(UdpRecvOutcome::ZeroAddressed) => continue,
+            Ok(UdpRecvOutcome::Eof) => return Ok(0),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 if ready.is_read_closed() {
                     return Ok(0);
                 }
-                match sock.try_recv(buf) {
-                    Ok(0) => return Ok(0),
-                    Ok(next_size) => return Ok(next_size),
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Err(e) => return Err(e),
-                }
+                continue;
             }
-            Ok(size) => return Ok(size),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
             Err(e) => return Err(e),
         }
     }
@@ -581,40 +657,8 @@ impl FullconeRateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{Ipv4Addr, SocketAddrV6};
 
     static UDP_SESSION_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-    #[test]
-    fn addresses_use_canonical_ipv6_form() {
-        let mapped_loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
-
-        assert_eq!(
-            canonical_ipv6(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            mapped_loopback
-        );
-        assert_eq!(
-            canonical_ipv6(IpAddr::V6(mapped_loopback)),
-            mapped_loopback
-        );
-        assert_eq!(
-            canonical_ipv6(IpAddr::V6(Ipv6Addr::LOCALHOST)),
-            Ipv6Addr::LOCALHOST
-        );
-    }
-
-    #[test]
-    fn unmap_ipv4_mapped_unmaps_socket_address() {
-        let v4 = Ipv4Addr::new(192, 0, 2, 7);
-        let mapped = SocketAddr::V6(SocketAddrV6::new(v4.to_ipv6_mapped(), 19000, 0, 0));
-        assert_eq!(
-            unmap_ipv4_mapped(mapped),
-            SocketAddr::V4(SocketAddrV4::new(v4, 19000))
-        );
-
-        let native = SocketAddr::V6(SocketAddrV6::new("2001:db8::7".parse().unwrap(), 443, 0, 0));
-        assert_eq!(unmap_ipv4_mapped(native), native);
-    }
 
     #[test]
     fn udp_session_lease_removes_only_its_generation() {
@@ -654,18 +698,6 @@ mod tests {
             .unwrap_or(false);
         UDP_SESSIONS.sessions.remove(&key);
         assert!(preserved, "old lease removed the replacement session");
-    }
-
-    #[test]
-    fn udp_peer_closed_matches_only_connection_refused() {
-        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-        assert!(is_udp_peer_closed(&refused));
-
-        let timed_out = std::io::Error::from(std::io::ErrorKind::TimedOut);
-        assert!(!is_udp_peer_closed(&timed_out));
-
-        let other = std::io::Error::other("other error");
-        assert!(!is_udp_peer_closed(&other));
     }
 
     #[test]

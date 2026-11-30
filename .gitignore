@@ -6,4 +6,5 @@ geoip.dat
 geosite.dat
 src/protos/
 .gitback/
+.vscode/
 rfor-*.tar.gz

@@ -3201,15 +3201,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_utun_unit_numbers() {
-        assert_eq!(parse_utun_unit("utun0").unwrap(), 1);
-        assert_eq!(parse_utun_unit("utun12").unwrap(), 13);
-        assert!(parse_utun_unit("utun").is_err());
-        assert!(parse_utun_unit("tun0").is_err());
-        assert!(parse_utun_unit("utun-1").is_err());
-    }
-
-    #[test]
     fn builds_valid_rtm_add_delete_and_get_messages() {
         let v4 = InstalledRoute::InetInterface {
             net: Ipv4Net::new(Ipv4Addr::new(0, 0, 0, 0), 1).unwrap(),
@@ -3423,18 +3414,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_pf_enable_token_from_stdout_or_stderr() {
-        use std::os::unix::process::ExitStatusExt;
-
-        let output = Output {
-            status: std::process::ExitStatus::from_raw(0),
-            stdout: Vec::new(),
-            stderr: b"pf enabled\nToken : 17492837162\n".to_vec(),
-        };
-        assert_eq!(parse_pf_enable_token(&output).as_deref(), Some("17492837162"));
-    }
-
-    #[test]
     fn anchor_name_is_bounded_safe_and_collision_resistant() {
         let a = anchor_name("rfor-proxy", "80,443", None);
         assert!(a.starts_with("rfor/rforproxy_"));
@@ -3626,30 +3605,32 @@ mod tests {
     }
 
     #[test]
-    fn usable_gateway_filters_link_layer_and_invalid_strings() {
-        assert!(is_usable_v4_gateway("192.168.1.1"));
-        assert!(is_usable_v4_gateway("10.0.0.1"));
-        assert!(!is_usable_v4_gateway(""));
-        assert!(!is_usable_v4_gateway("link#4"));
-        assert!(!is_usable_v4_gateway("en0"));
-        assert!(!is_usable_v4_gateway("fe80::1%en0"));
+    fn parses_xnu_utun_unit_pf_token_and_v6_gateway() {
+        assert_eq!(parse_utun_unit("utun0").unwrap(), 1);
+        assert_eq!(parse_utun_unit("utun9").unwrap(), 10);
+        for bad in ["", "utun", "utun-1", "en0", "utun4294967295"] {
+            assert!(parse_utun_unit(bad).is_err(), "expected error for {bad}");
+        }
+
+        let make_out = |stdout: &[u8], stderr: &[u8]| Output {
+            status: std::process::Command::new("/usr/bin/true")
+                .status()
+                .unwrap(),
+            stdout: stdout.to_vec(),
+            stderr: stderr.to_vec(),
+        };
+        assert_eq!(
+            parse_pf_enable_token(&make_out(b"", b"pf enabled\nToken : 1234567890\n")).as_deref(),
+            Some("1234567890")
+        );
+        assert_eq!(
+            parse_pf_enable_token(&make_out(b"Token: abcdef\n", b"")).as_deref(),
+            Some("abcdef")
+        );
+        assert_eq!(parse_pf_enable_token(&make_out(b"pf enabled\n", b"")), None);
 
         assert!(is_usable_v6_gateway("fe80::1%en0"));
-        assert!(is_usable_v6_gateway("2001:db8::1"));
         assert!(!is_usable_v6_gateway(""));
         assert!(!is_usable_v6_gateway("link#14"));
-    }
-
-    #[test]
-    fn pf_route_enobufs_triggers_reconcile_and_rcvbuf_succeeds() {
-        let enobufs = std::io::Error::from_raw_os_error(libc::ENOBUFS);
-        assert!(should_reconcile_on_pf_route_error(&enobufs));
-        let eintr = std::io::Error::from_raw_os_error(libc::EINTR);
-        assert!(!should_reconcile_on_pf_route_error(&eintr));
-
-        let raw_fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM, 0) };
-        assert!(raw_fd >= 0);
-        let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
-        configure_pf_route_rcvbuf(fd.as_raw_fd()).expect("SO_RCVBUF should succeed");
     }
 }

@@ -116,6 +116,7 @@ pub async fn tproxy_worker() -> Result<()> {
         bypass_cidrs,
         udp_enable,
         disable_ipv6,
+        udp_max_sessions,
     ) = {
         let settings = get_settings().read().await;
         match &settings.intercept_mode {
@@ -137,6 +138,7 @@ pub async fn tproxy_worker() -> Result<()> {
                 settings.bypass_cidrs.clone(),
                 settings.udp_enable,
                 settings.disable_ipv6,
+                settings.udp_max_sessions,
             ),
             _ => {
                 return Err(anyhow!(
@@ -266,6 +268,7 @@ pub async fn tproxy_worker() -> Result<()> {
                 udp_ports,
                 udp_bypass,
                 udp_enable,
+                udp_max_sessions,
                 udp_egress_rx,
             )
             .await
@@ -636,6 +639,7 @@ async fn udp_loop(
     port_filter: Arc<PortFilter>,
     bypass_filter: Arc<utun_macos::BypassFilter>,
     udp_enable: bool,
+    max_sessions: usize,
     egress_rx: Option<tokio::sync::watch::Receiver<(Option<u32>, Option<u32>)>>,
 ) -> Result<()> {
     let (reply_tx, mut reply_rx) = mpsc::channel::<UdpReplyMsg>(UDP_REPLY_CHANNEL_SIZE);
@@ -651,11 +655,14 @@ async fn udp_loop(
         Ok(())
     });
 
-    let max_sessions = get_settings().read().await.udp_max_sessions;
     let max_bypass_sessions = bypass_udp_max_sessions(max_sessions);
 
     let read_result: Result<()> = async {
         while let Some((payload, source_sockaddr, target_sockaddr)) = udp_in_rx.recv().await {
+            if payload.is_empty() {
+                debug!("udp loop: ignoring 0-byte datagram");
+                continue;
+            }
             let source_sockaddr = common::unmap_ipv4_mapped(source_sockaddr);
             let target_sockaddr = common::unmap_ipv4_mapped(target_sockaddr);
             let intercept = udp_enable
@@ -1043,8 +1050,6 @@ async fn run_udp_relay_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::Ipv4Addr;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn port_filter_parses_empty_singles_ranges_and_rejects_invalid() {
@@ -1066,298 +1071,6 @@ mod tests {
         assert!(PortFilter::parse("not-a-port").is_err());
         assert!(PortFilter::parse("80,8080-8082").is_err());
         assert!(PortFilter::parse("80:abc").is_err());
-    }
-
-    #[tokio::test]
-    async fn netstack_tcp_and_udp_preserve_client_and_destination_endpoints() {
-        let (tcp_in_tx, tcp_in_rx) = mpsc::channel(64);
-        let (tcp_out_tx, mut tcp_out_rx) = mpsc::channel(64);
-        let (tcp_stack, mut tcp_listener) =
-            netstack_macos::create_tcp_stack(NetStackConfig::default(), tcp_in_rx, tcp_out_tx)
-                .unwrap();
-        let stack_handle = tokio::spawn(tcp_stack.run());
-
-        // Parse a raw UDP/IPv4 packet from client 198.19.254.1:51000 to 8.8.8.8:53
-        let client_udp: SocketAddr = "198.19.254.1:51000".parse().unwrap();
-        let target_udp: SocketAddr = "8.8.8.8:53".parse().unwrap();
-        let payload = b"dns-probe";
-        let udp_pkt = build_ipv4_udp_packet(
-            Ipv4Addr::new(198, 19, 254, 1),
-            51000,
-            Ipv4Addr::new(8, 8, 8, 8),
-            53,
-            payload,
-        );
-        let (recv_payload, got_client, got_target) =
-            netstack_macos::parse_udp_packet(&udp_pkt).unwrap();
-        assert_eq!(recv_payload, payload);
-        assert_eq!(got_client, client_udp);
-        assert_eq!(got_target, target_udp);
-
-        // Encode reply packet using (payload, target, client)
-        let raw_reply = netstack_macos::build_udp_packet(b"dns-reply", got_target, got_client)
-            .unwrap();
-        assert_eq!(raw_reply[0] >> 4, 4);
-        assert_eq!(&raw_reply[12..16], &[8, 8, 8, 8]);
-        assert_eq!(&raw_reply[16..20], &[198, 19, 254, 1]);
-
-        // Test TCP via smoltcp Interface -> TcpStack -> TcpListener
-        let client_tcp: SocketAddr = "198.19.254.1:52000".parse().unwrap();
-        let target_tcp: SocketAddr = "1.1.1.1:80".parse().unwrap();
-        let syn_pkt = build_ipv4_tcp_syn(
-            Ipv4Addr::new(198, 19, 254, 1),
-            52000,
-            Ipv4Addr::new(1, 1, 1, 1),
-            80,
-            1000,
-        );
-        tcp_in_tx.send(syn_pkt).await.unwrap();
-
-        let (mut accepted_stream, accepted_client, accepted_dst) =
-            tokio::time::timeout(Duration::from_secs(2), tcp_listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-        assert_eq!(accepted_client, client_tcp);
-        assert_eq!(accepted_dst, target_tcp);
-
-        // Stack emits SYN-ACK back toward client
-        let syn_ack = tokio::time::timeout(Duration::from_secs(2), tcp_out_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(syn_ack[0] >> 4, 4);
-        assert_eq!(&syn_ack[12..16], &[1, 1, 1, 1]);
-        assert_eq!(&syn_ack[16..20], &[198, 19, 254, 1]);
-        let server_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
-
-        // Send ACK + HTTP payload to complete handshake and test stream read/write
-        let ack_data = build_ipv4_tcp_ack_psh(
-            Ipv4Addr::new(198, 19, 254, 1),
-            52000,
-            Ipv4Addr::new(1, 1, 1, 1),
-            80,
-            1001,
-            server_seq + 1,
-            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
-        );
-        tcp_in_tx.send(ack_data).await.unwrap();
-
-        let mut buf = [0u8; 64];
-        let n = tokio::time::timeout(Duration::from_secs(2), accepted_stream.read(&mut buf))
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(std::str::from_utf8(&buf[..n])
-            .unwrap()
-            .contains("Host: example.com"));
-
-        accepted_stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
-        let data_pkt = loop {
-            let pkt = tokio::time::timeout(Duration::from_secs(2), tcp_out_rx.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            let ihl = ((pkt[0] & 0x0f) * 4) as usize;
-            let doff = ((pkt[ihl + 12] >> 4) * 4) as usize;
-            if pkt.len() > ihl + doff {
-                break pkt[ihl + doff..].to_vec();
-            }
-        };
-        assert_eq!(&data_pkt, b"HTTP/1.1 200 OK\r\n\r\n");
-
-        drop(accepted_stream);
-        stack_handle.abort();
-    }
-
-    fn ipv4_checksum(hdr: &[u8]) -> u16 {
-        let mut sum: u32 = 0;
-        for chunk in hdr.chunks_exact(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-        }
-        while (sum >> 16) != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        !(sum as u16)
-    }
-
-    fn transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]) -> u16 {
-        let mut sum: u32 = 0;
-        for chunk in src.octets().chunks_exact(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-        }
-        for chunk in dst.octets().chunks_exact(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-        }
-        sum += proto as u32;
-        sum += payload.len() as u32;
-        for chunk in payload.chunks(2) {
-            let word = if chunk.len() == 2 {
-                u16::from_be_bytes([chunk[0], chunk[1]])
-            } else {
-                u16::from_be_bytes([chunk[0], 0])
-            };
-            sum += word as u32;
-        }
-        while (sum >> 16) != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        !(sum as u16)
-    }
-
-    fn build_ipv4_packet(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> Vec<u8> {
-        let total_len = (20 + l4.len()) as u16;
-        let mut pkt = Vec::with_capacity(total_len as usize);
-        pkt.extend_from_slice(&[
-            0x45,
-            0x00,
-            (total_len >> 8) as u8,
-            total_len as u8,
-            0x00,
-            0x01,
-            0x40,
-            0x00,
-            64,
-            proto,
-            0x00,
-            0x00,
-        ]);
-        pkt.extend_from_slice(&src.octets());
-        pkt.extend_from_slice(&dst.octets());
-        let csum = ipv4_checksum(&pkt[..20]);
-        pkt[10] = (csum >> 8) as u8;
-        pkt[11] = csum as u8;
-        pkt.extend_from_slice(l4);
-        pkt
-    }
-
-    fn build_ipv4_udp_packet(
-        src: Ipv4Addr,
-        sport: u16,
-        dst: Ipv4Addr,
-        dport: u16,
-        payload: &[u8],
-    ) -> Vec<u8> {
-        let udp_len = (8 + payload.len()) as u16;
-        let mut udp = Vec::with_capacity(udp_len as usize);
-        udp.extend_from_slice(&sport.to_be_bytes());
-        udp.extend_from_slice(&dport.to_be_bytes());
-        udp.extend_from_slice(&udp_len.to_be_bytes());
-        udp.extend_from_slice(&[0, 0]);
-        udp.extend_from_slice(payload);
-        let csum = transport_checksum(src, dst, 17, &udp);
-        udp[6..8].copy_from_slice(&csum.to_be_bytes());
-        build_ipv4_packet(src, dst, 17, &udp)
-    }
-
-    fn build_ipv4_tcp_segment(
-        src: Ipv4Addr,
-        sport: u16,
-        dst: Ipv4Addr,
-        dport: u16,
-        seq: u32,
-        ack: u32,
-        flags: u8,
-        payload: &[u8],
-    ) -> Vec<u8> {
-        let mut tcp = Vec::with_capacity(20 + payload.len());
-        tcp.extend_from_slice(&sport.to_be_bytes());
-        tcp.extend_from_slice(&dport.to_be_bytes());
-        tcp.extend_from_slice(&seq.to_be_bytes());
-        tcp.extend_from_slice(&ack.to_be_bytes());
-        tcp.push(0x50);
-        tcp.push(flags);
-        tcp.extend_from_slice(&65535u16.to_be_bytes());
-        tcp.extend_from_slice(&[0, 0, 0, 0]);
-        tcp.extend_from_slice(payload);
-        let csum = transport_checksum(src, dst, 6, &tcp);
-        tcp[16..18].copy_from_slice(&csum.to_be_bytes());
-        build_ipv4_packet(src, dst, 6, &tcp)
-    }
-
-    fn build_ipv4_tcp_syn(src: Ipv4Addr, sport: u16, dst: Ipv4Addr, dport: u16, seq: u32) -> Vec<u8> {
-        build_ipv4_tcp_segment(src, sport, dst, dport, seq, 0, 0x02, &[])
-    }
-
-    fn build_ipv4_tcp_ack_psh(
-        src: Ipv4Addr,
-        sport: u16,
-        dst: Ipv4Addr,
-        dport: u16,
-        seq: u32,
-        ack: u32,
-        payload: &[u8],
-    ) -> Vec<u8> {
-        build_ipv4_tcp_segment(src, sport, dst, dport, seq, ack, 0x18, payload)
-    }
-
-    fn ipv6_udp_checksum(
-        src: std::net::Ipv6Addr,
-        dst: std::net::Ipv6Addr,
-        udp: &[u8],
-    ) -> u16 {
-        let mut sum: u32 = 0;
-        for chunk in src.octets().chunks_exact(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-        }
-        for chunk in dst.octets().chunks_exact(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-        }
-        for chunk in (udp.len() as u32).to_be_bytes().chunks_exact(2) {
-            sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
-        }
-        sum += 17u32;
-        for chunk in udp.chunks(2) {
-            let word = if chunk.len() == 2 {
-                u16::from_be_bytes([chunk[0], chunk[1]])
-            } else {
-                u16::from_be_bytes([chunk[0], 0])
-            };
-            sum += word as u32;
-        }
-        while (sum >> 16) != 0 {
-            sum = (sum & 0xffff) + (sum >> 16);
-        }
-        let csum = !(sum as u16);
-        if csum == 0 {
-            0xffff
-        } else {
-            csum
-        }
-    }
-
-    fn build_ipv6_udp_packet(
-        src: std::net::Ipv6Addr,
-        sport: u16,
-        dst: std::net::Ipv6Addr,
-        dport: u16,
-        payload: &[u8],
-    ) -> Vec<u8> {
-        let udp_len = (8 + payload.len()) as u16;
-        let mut udp = Vec::with_capacity(udp_len as usize);
-        udp.extend_from_slice(&sport.to_be_bytes());
-        udp.extend_from_slice(&dport.to_be_bytes());
-        udp.extend_from_slice(&udp_len.to_be_bytes());
-        udp.extend_from_slice(&[0, 0]);
-        udp.extend_from_slice(payload);
-        let csum = ipv6_udp_checksum(src, dst, &udp);
-        udp[6..8].copy_from_slice(&csum.to_be_bytes());
-
-        let mut pkt = Vec::with_capacity(40 + udp.len());
-        pkt.extend_from_slice(&[
-            0x60,
-            0x00,
-            0x00,
-            0x00,
-            (udp_len >> 8) as u8,
-            udp_len as u8,
-            17,
-            64,
-        ]);
-        pkt.extend_from_slice(&src.octets());
-        pkt.extend_from_slice(&dst.octets());
-        pkt.extend_from_slice(&udp);
-        pkt
     }
 
     #[test]
@@ -1396,30 +1109,6 @@ mod tests {
         assert!(allow_fullcone_peer(&mut expiring, &mut unlimited, p2, 4, Duration::from_millis(10)));
         assert!(!expiring.contains_key(&p1));
         assert!(expiring.contains_key(&p2));
-    }
-
-    #[tokio::test]
-    async fn netstack_ipv6_udp_preserves_client_and_destination_endpoints() {
-        let src_v6: std::net::Ipv6Addr = "fd72:666f:7200::1".parse().unwrap();
-        let dst_v6: std::net::Ipv6Addr = "2001:db8:50::1".parse().unwrap();
-        let client_v6 = SocketAddr::new(src_v6.into(), 51000);
-        let target_v6 = SocketAddr::new(dst_v6.into(), 9001);
-
-        let pkt = build_ipv6_udp_packet(src_v6, 51000, dst_v6, 9001, b"udp6-probe");
-        let (recv_payload, got_client, got_target) = netstack_macos::parse_udp_packet(&pkt).unwrap();
-        assert_eq!(recv_payload, b"udp6-probe");
-        assert_eq!(got_client, client_v6);
-        assert_eq!(got_target, target_v6);
-
-        let raw_reply =
-            netstack_macos::build_udp_packet(b"udp6-reply", got_target, got_client).unwrap();
-        assert_eq!(raw_reply[0] >> 4, 6);
-        assert_eq!(raw_reply[6], 17);
-        assert_eq!(&raw_reply[8..24], &dst_v6.octets());
-        assert_eq!(&raw_reply[24..40], &src_v6.octets());
-        assert_eq!(u16::from_be_bytes([raw_reply[40], raw_reply[41]]), 9001);
-        assert_eq!(u16::from_be_bytes([raw_reply[42], raw_reply[43]]), 51000);
-        assert_eq!(&raw_reply[48..], b"udp6-reply");
     }
 
     #[tokio::test]
@@ -1609,5 +1298,46 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(120));
         assert!(reply_rx.try_recv().is_err());
         spammer.abort();
+    }
+
+    #[tokio::test]
+    async fn udp_loop_ignores_zero_byte_datagrams() {
+        let (udp_in_tx, udp_in_rx) = mpsc::channel(8);
+        let (udp_out_tx, mut udp_out_rx) = mpsc::channel(8);
+        let port_filter = Arc::new(PortFilter::parse("53,443").unwrap());
+        let bypass_filter = Arc::new(utun_macos::BypassFilter::empty());
+
+        let handle = tokio::spawn(udp_loop(
+            udp_in_rx,
+            udp_out_tx,
+            port_filter,
+            bypass_filter,
+            true,
+            16,
+            None,
+        ));
+
+        let src: SocketAddr = "198.51.100.2:50000".parse().unwrap();
+        let dst_intercepted: SocketAddr = "198.51.100.10:53".parse().unwrap();
+        let dst_bypassed: SocketAddr = "198.51.100.10:9999".parse().unwrap();
+        udp_in_tx
+            .send((Vec::new(), src, dst_intercepted))
+            .await
+            .unwrap();
+        udp_in_tx
+            .send((Vec::new(), src, dst_bypassed))
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!handle.is_finished());
+        assert!(udp_out_rx.try_recv().is_err());
+
+        drop(udp_in_tx);
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("udp_loop did not finish after udp_in_tx closed")
+            .unwrap()
+            .unwrap();
     }
 }

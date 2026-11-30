@@ -12,7 +12,6 @@ mod profiler;
 
 use std::sync::OnceLock;
 use redirect::redirect_worker;
-use tokio::task::JoinHandle;
 use tokio::try_join;
 
 use std::sync::Arc;
@@ -47,13 +46,6 @@ pub fn init_settings() -> Result<()> {
     SETTINGS
         .set(settings)
         .map_err(|_| anyhow!("settings already initialized"))
-}
-
-async fn flatten(handle: JoinHandle<Result<()>>) -> Result<()> {
-    handle.await.map_err(|err| {
-        error!("Task handling failed: {:?}", err);
-        anyhow!("handling failed with error: {:?}", err)
-    })?
 }
 
 async fn reload_worker(
@@ -153,20 +145,17 @@ async fn main() -> Result<()> {
 
     let profiler_store = Arc::new(std::sync::Mutex::new(profiler));
 
-    let tproxy_worker = tokio::spawn(tproxy::tproxy_worker());
-    let socks_worker = tokio::spawn(socks5::socks5_worker());
-    let redirect_worker = tokio::spawn(redirect_worker());
-    let stats_worker = tokio::spawn(stats::stats_logger_worker());
-    let reload_worker = tokio::spawn(reload_worker(profiler_store.clone()));
-
+    // Poll top-level workers directly inside `try_join!` rather than detached `tokio::spawn`
+    // tasks so that when any worker or signal exits `select!`, all worker futures are dropped
+    // synchronously before `main()` runs `tproxy::clean_environment()`.
     let result = tokio::select! {
         res = async {
             try_join!(
-                flatten(tproxy_worker),
-                flatten(socks_worker),
-                flatten(redirect_worker),
-                flatten(stats_worker),
-                flatten(reload_worker)
+                tproxy::tproxy_worker(),
+                socks5::socks5_worker(),
+                redirect_worker(),
+                stats::stats_logger_worker(),
+                reload_worker(profiler_store.clone())
             )
             .map(|_| ())
         } => res,
@@ -194,41 +183,20 @@ async fn main() -> Result<()> {
     }
 }
 
-fn ansi_enabled(stdout_tty: bool, stderr_tty: bool) -> bool {
-    // tracing's formatter may write to either stream depending on how it is
-    // embedded. Only colorize when both are terminals so a redirected stdout
-    // (for example rc.subr -> syslog) never receives escape sequences.
-    stdout_tty && stderr_tty
-}
-
 fn init_logging() {
     use std::io::IsTerminal;
 
     let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| "rfor=info".into());
 
+    // Only emit ANSI escapes when both streams are interactive terminals so
+    // redirected logs (e.g. rc.subr -> syslog) stay plain text.
     tracing_subscriber::fmt()
         .with_env_filter(env_filter)
-        .with_ansi(ansi_enabled(
-            std::io::stdout().is_terminal(),
-            std::io::stderr().is_terminal(),
-        ))
+        .with_ansi(std::io::stdout().is_terminal() && std::io::stderr().is_terminal())
         .with_target(true)
         .with_thread_ids(false)
         .with_file(true)
         .with_line_number(true)
         .init();
-}
-
-#[cfg(test)]
-mod logging_tests {
-    use super::ansi_enabled;
-
-    #[test]
-    fn ansi_requires_both_streams_to_be_a_tty() {
-        assert!(ansi_enabled(true, true));
-        assert!(!ansi_enabled(false, true));
-        assert!(!ansi_enabled(true, false));
-        assert!(!ansi_enabled(false, false));
-    }
 }

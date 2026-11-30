@@ -174,87 +174,59 @@ mod tests {
 
 
     #[test]
-    fn nxdomain_response() {
+    fn nxdomain_response_echoes_question_and_rejects_invalid() {
         let mut query = build_query("ads.example.com");
         query[0] = 0xab;
-        query[1] = 0xcd; // ID
+        query[1] = 0xcd;
         let resp = build_nxdomain_response(&query).unwrap();
-        // ID echoed
         assert_eq!(&resp[0..2], &[0xab, 0xcd]);
         let flags = u16::from_be_bytes([resp[2], resp[3]]);
-        assert!(flags & 0x8000 != 0, "QR must be set");
-        assert!(flags & 0x0080 != 0, "RA must be set");
-        assert_eq!(flags & 0x000f, 3, "RCODE must be NXDOMAIN");
-        assert!(flags & 0x0100 != 0, "RD preserved");
-        // no answer/authority/additional records
+        assert!(flags & 0x8000 != 0 && flags & 0x0080 != 0 && flags & 0x0100 != 0);
+        assert_eq!(flags & 0x000f, 3);
         assert_eq!(&resp[6..12], &[0; 6]);
-        // question section echoed verbatim
-        assert_eq!(&resp[12..], &query[12..query.len()]);
-        // a response must not be accepted as a query again
+        assert_eq!(&resp[12..], &query[12..]);
         assert_eq!(parse_host(&resp), None);
         assert_eq!(build_nxdomain_response(&resp), None);
-    }
 
-    #[test]
-    fn nxdomain_rejects_non_query() {
         assert_eq!(build_nxdomain_response(b""), None);
         assert_eq!(build_nxdomain_response(&[0u8; 5]), None);
-        let mut msg = build_query("www.example.com");
-        msg[5] = 0x00; // QDCOUNT = 0
-        assert_eq!(build_nxdomain_response(&msg), None);
+        query[5] = 0; // QDCOUNT = 0
+        assert_eq!(build_nxdomain_response(&query), None);
     }
 
     #[test]
-    fn parse_udp_query() {
-        let msg = build_query("www.Example.com");
-        assert_eq!(parse_host(&msg), Some("www.example.com".to_string()));
-    }
+    fn parses_udp_tcp_and_compressed_queries_and_rejects_invalid() {
+        assert_eq!(
+            parse_host(&build_query("www.Example.com")),
+            Some("www.example.com".to_string())
+        );
 
-    #[test]
-    fn parse_tcp_query() {
-        let msg = build_query("a.b.cn");
-        let mut tcp = (msg.len() as u16).to_be_bytes().to_vec();
-        tcp.extend_from_slice(&msg);
+        let tcp_msg = build_query("a.b.cn");
+        let mut tcp = (tcp_msg.len() as u16).to_be_bytes().to_vec();
+        tcp.extend_from_slice(&tcp_msg);
         assert_eq!(parse_host_tcp(&tcp), Some("a.b.cn".to_string()));
-    }
 
-    #[test]
-    fn reject_response() {
-        let mut msg = build_query("www.example.com");
-        msg[2] = 0x81; // QR=1
-        assert_eq!(parse_host(&msg), None);
-    }
+        // Compression pointer in second question is tolerated defensively.
+        let mut compressed = build_query("www.example.com");
+        compressed[5] = 0x02;
+        compressed.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
+        assert_eq!(parse_host(&compressed), Some("www.example.com".to_string()));
 
-    #[test]
-    fn reject_garbage() {
         assert_eq!(parse_host(b""), None);
         assert_eq!(parse_host(&[0u8; 5]), None);
         assert_eq!(parse_host_tcp(&[0x00]), None);
         assert_eq!(parse_host_tcp(&[0xff, 0xff, 0x00]), None);
-    }
 
-    #[test]
-    fn reject_empty_question() {
-        let mut msg = build_query("www.example.com");
-        msg[5] = 0x00; // QDCOUNT = 0
-        assert_eq!(parse_host(&msg), None);
-    }
+        let mut qr_set = build_query("www.example.com");
+        qr_set[2] = 0x81;
+        assert_eq!(parse_host(&qr_set), None);
 
-    #[test]
-    fn parse_compressed_qname() {
-        // A compression pointer inside the question section is unusual but
-        // legal; make sure we handle pointers defensively.
-        let mut msg = build_query("www.example.com");
-        msg[5] = 0x02; // QDCOUNT = 2
-        // second question reuses the first QNAME via a pointer to offset 12
-        msg.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01]);
-        assert_eq!(parse_host(&msg), Some("www.example.com".to_string()));
-    }
+        let mut empty_q = build_query("www.example.com");
+        empty_q[5] = 0x00;
+        assert_eq!(parse_host(&empty_q), None);
 
-    #[test]
-    fn reject_invalid_labels() {
-        let mut msg = build_query("www.example.com");
-        msg[15] = 0x01; // invalid label byte
-        assert_eq!(parse_host(&msg), None);
+        let mut bad_label = build_query("www.example.com");
+        bad_label[15] = 0x01;
+        assert_eq!(parse_host(&bad_label), None);
     }
 }

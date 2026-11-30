@@ -1,0 +1,235 @@
+name: Publish QEMU Test Images
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'tests/qemu/**'
+      - 'tests/integration/freebsd.rs'
+      - 'tests/integration/openbsd.rs'
+      - '.github/workflows/qemu-images.yaml'
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  runner-and-builder:
+    name: Build multi-arch QEMU runner & cross-builder
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lowercase repository owner
+        id: owner
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push rfor-qemu-runner:v1
+        uses: docker/build-push-action@v6
+        with:
+          context: tests/qemu
+          target: qemu-runner
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/${{ steps.owner.outputs.owner }}/rfor-qemu-runner:v1
+
+      - name: Build and push rfor-cross-builder:v1
+        uses: docker/build-push-action@v6
+        with:
+          context: tests/qemu
+          target: cross-builder
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ghcr.io/${{ steps.owner.outputs.owner }}/rfor-cross-builder:v1
+
+  openbsd-sysroot:
+    name: Build multi-arch OpenBSD 8.0 sysroots
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lowercase repository owner
+        id: owner
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push amd64 & arm64 OpenBSD 8.0 sysroots
+        run: |
+          set -euxo pipefail
+          OWNER="${{ steps.owner.outputs.owner }}"
+          for pair in "amd64:amd64" "arm64:arm64"; do
+            OBSD_ARCH="${pair%%:*}"
+            OCI_ARCH="${pair##*:}"
+            rm -rf /tmp/sets /tmp/ctx
+            mkdir -p /tmp/sets /tmp/ctx/sysroot
+            BASE_URL="https://cdn.openbsd.org/pub/OpenBSD/8.0/$OBSD_ARCH"
+            curl -fL --retry 3 -o /tmp/sets/SHA256 "$BASE_URL/SHA256"
+            for file in base80.tgz comp80.tgz; do
+              curl -fL --retry 3 -o "/tmp/sets/$file" "$BASE_URL/$file"
+              expected="$(awk -v f="($file)" '$2 == f {print $4}' /tmp/sets/SHA256)"
+              actual="$(sha256sum "/tmp/sets/$file" | awk '{print $1}')"
+              test "$expected" = "$actual"
+              tar -xzf "/tmp/sets/$file" -C /tmp/ctx/sysroot ./usr/include ./usr/lib
+            done
+            printf 'FROM scratch\nCOPY sysroot /sysroot\n' > /tmp/ctx/Dockerfile
+            docker buildx build --platform "linux/$OCI_ARCH" --push \
+              -t "ghcr.io/$OWNER/rfor-openbsd-sysroot:8.0-$OCI_ARCH" /tmp/ctx
+          done
+          docker buildx imagetools create \
+            -t "ghcr.io/$OWNER/rfor-openbsd-sysroot:8.0" \
+            "ghcr.io/$OWNER/rfor-openbsd-sysroot:8.0-amd64" \
+            "ghcr.io/$OWNER/rfor-openbsd-sysroot:8.0-arm64"
+
+  freebsd-vm-arch:
+    name: Build FreeBSD 15.1 (${{ matrix.oci_arch }}) containerDisk
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            oci_arch: amd64
+            cache_sub: freebsd-15.1-x86_64
+          - runner: ubuntu-24.04-arm
+            oci_arch: arm64
+            cache_sub: freebsd-15.1
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Enable KVM and install qemu-utils
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils xz-utils
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lowercase repository owner
+        id: owner
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare FreeBSD 15.1 qcow2 from official verified image
+        env:
+          RFOR_NO_GHCR: '1'
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+        run: cargo test --test integration freebsd_build_image -- --ignored --nocapture
+
+      - name: Flatten and push arch containerDisk
+        run: |
+          set -euxo pipefail
+          mkdir -p /tmp/freebsd-ctx
+          qemu-img convert -O qcow2 -c "${{ runner.temp }}/cache/rfor/${{ matrix.cache_sub }}/FreeBSD-15.1-prepared.qcow2" /tmp/freebsd-ctx/freebsd.qcow2
+          printf 'FROM scratch\nCOPY freebsd.qcow2 /disk/freebsd.qcow2\n' > /tmp/freebsd-ctx/Dockerfile
+          docker buildx build --platform "linux/${{ matrix.oci_arch }}" --push \
+            -t "ghcr.io/${{ steps.owner.outputs.owner }}/rfor-vm-freebsd:15.1-${{ matrix.oci_arch }}" /tmp/freebsd-ctx
+
+  freebsd-vm-manifest:
+    name: Merge multi-arch rfor-vm-freebsd:15.1
+    needs: freebsd-vm-arch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          docker buildx imagetools create \
+            -t "ghcr.io/$OWNER/rfor-vm-freebsd:15.1" \
+            "ghcr.io/$OWNER/rfor-vm-freebsd:15.1-amd64" \
+            "ghcr.io/$OWNER/rfor-vm-freebsd:15.1-arm64"
+
+  openbsd-vm-arch:
+    name: Build OpenBSD 8.0 (${{ matrix.oci_arch }}) containerDisk
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            oci_arch: amd64
+            rust_arch: x86_64
+          - runner: ubuntu-24.04-arm
+            oci_arch: arm64
+            rust_arch: aarch64
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Enable KVM and install qemu-utils
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends qemu-utils
+          if [ -e /dev/kvm ]; then sudo chmod 666 /dev/kvm; fi
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Lowercase repository owner
+        id: owner
+        run: echo "owner=$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - name: Autoinstall OpenBSD 8.0 qcow2 from official verified media
+        env:
+          RFOR_NO_GHCR: '1'
+          XDG_CACHE_HOME: ${{ runner.temp }}/cache
+        run: cargo test --test integration openbsd_build_image -- --ignored --nocapture
+
+      - name: Compress and push arch containerDisk
+        run: |
+          set -euxo pipefail
+          mkdir -p /tmp/openbsd-ctx
+          qemu-img convert -O qcow2 -c "${{ runner.temp }}/cache/rfor/openbsd-8.0-${{ matrix.rust_arch }}.qcow2" /tmp/openbsd-ctx/openbsd.qcow2
+          printf 'FROM scratch\nCOPY openbsd.qcow2 /disk/openbsd.qcow2\n' > /tmp/openbsd-ctx/Dockerfile
+          docker buildx build --platform "linux/${{ matrix.oci_arch }}" --push \
+            -t "ghcr.io/${{ steps.owner.outputs.owner }}/rfor-vm-openbsd:8.0-${{ matrix.oci_arch }}" /tmp/openbsd-ctx
+
+  openbsd-vm-manifest:
+    name: Merge multi-arch rfor-vm-openbsd:8.0
+    needs: openbsd-vm-arch
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          OWNER="$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')"
+          docker buildx imagetools create \
+            -t "ghcr.io/$OWNER/rfor-vm-openbsd:8.0" \
+            "ghcr.io/$OWNER/rfor-vm-openbsd:8.0-amd64" \
+            "ghcr.io/$OWNER/rfor-vm-openbsd:8.0-arm64"

@@ -1045,39 +1045,6 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn validate_settings_allows_utun_without_tproxy_listen() {
-        let settings = Settings {
-            debug: false,
-            pprof: None,
-            disable_ipv6: false,
-            tproxy_listen: None,
-            socks5_listen: None,
-            redirect_listen: None,
-            routetable: RouteTable::new(),
-            intercept_mode: InterceptMode::UTUN {
-                local_traffic: true,
-                ports: "80,443".to_string(),
-                utun_name: None,
-                egress_interface: None,
-                proxy_chain: "rfor-proxy".to_string(),
-                tcp_buffer_size: DEFAULT_UTUN_TCP_BUFFER_SIZE,
-            },
-            bypass_cidrs: BypassCidrs::default(),
-            egress_interface: None,
-            udp_enable: true,
-            udp_timeout: 60,
-            udp_fullcone: false,
-            udp_fullcone_max_sockets: 64,
-            udp_fullcone_socket_timeout: 30,
-            udp_fullcone_rate_limit: 10,
-            udp_max_sessions: 1024,
-            drop_reply: DropReply::default(),
-        };
-        assert!(validate_settings(&settings).is_ok());
-    }
-
     #[test]
     fn parse_egress_interface_supports_top_level_and_manual_intercept() {
         let top_level = parse_config_yaml("egress-interface: \" en0 \"\ntraffic-intercept:\n  mode: manual\n");
@@ -1134,8 +1101,8 @@ mod tests {
     }
 
     #[test]
-    fn validate_settings_allows_slash_one_bypass_for_utun_modes() {
-        let make_settings = |local_traffic: bool, bypass_cidrs: BypassCidrs| Settings {
+    fn validate_settings_and_slash_one_bypass_boundary() {
+        let mut s = Settings {
             debug: false,
             pprof: None,
             disable_ipv6: false,
@@ -1143,17 +1110,10 @@ mod tests {
             socks5_listen: None,
             redirect_listen: None,
             routetable: RouteTable::new(),
-            intercept_mode: InterceptMode::UTUN {
-                local_traffic,
-                ports: "80,443".to_string(),
-                utun_name: None,
-                egress_interface: None,
-                proxy_chain: "rfor-proxy".to_string(),
-                tcp_buffer_size: DEFAULT_UTUN_TCP_BUFFER_SIZE,
-            },
-            bypass_cidrs,
+            intercept_mode: InterceptMode::MANUAL,
+            bypass_cidrs: BypassCidrs::default(),
             egress_interface: None,
-            udp_enable: true,
+            udp_enable: false,
             udp_timeout: 60,
             udp_fullcone: false,
             udp_fullcone_max_sockets: 64,
@@ -1162,23 +1122,23 @@ mod tests {
             udp_max_sessions: 1024,
             drop_reply: DropReply::default(),
         };
+        assert!(validate_settings(&s).is_err());
 
-        assert!(validate_settings(&make_settings(
-            true,
-            BypassCidrs {
-                v4: vec!["0.0.0.0/1".to_string()],
-                v6: vec!["::/1".to_string()],
-            }
-        ))
-        .is_ok());
+        s.intercept_mode = InterceptMode::UTUN {
+            local_traffic: true,
+            ports: "80,443".to_string(),
+            utun_name: None,
+            egress_interface: None,
+            proxy_chain: "rfor".to_string(),
+            tcp_buffer_size: 262_144,
+        };
+        assert!(validate_settings(&s).is_ok());
 
-        assert!(validate_settings(&make_settings(
-            false,
-            BypassCidrs {
-                v4: vec!["0.0.0.0/1".to_string()],
-                v6: vec!["::/1".to_string()],
-            }
-        ))
-        .is_ok());
+        let cfg = parse_config_yaml(
+            "traffic-intercept:\n  mode: auto\n  bypass-cidrs:\n    - \"0.0.0.0/1\"\n    - \"::/1\"\n",
+        );
+        let parsed = parse_bypass_cidrs(&cfg).unwrap();
+        assert_eq!(parsed.v4, vec!["0.0.0.0/1".to_string()]);
+        assert_eq!(parsed.v6, vec!["::/1".to_string()]);
     }
 }

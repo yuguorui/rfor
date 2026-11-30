@@ -20,9 +20,10 @@ use url::Url;
 use tracing::info;
 
 use crate::get_settings;
-#[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
-use crate::utils::rfor_bind_addr;
-#[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")),
+    allow(unused_imports)
+)]
 use crate::utils::ToV6Net;
 use crate::utils::{to_io_err, ToV6SockAddr};
 
@@ -351,29 +352,28 @@ impl RouteTable {
             })?;
 
             #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
-            if matches!(
-                inbound_proto,
-                InboundProtocol::TPROXY | InboundProtocol::REDIRECT
-            ) {
-                if let InboundProtocol::TPROXY = inbound_proto {
-                    if let Some(bind_range) = &outbound.bind_range {
-                        if let Ok(ipv6_net) = context.src_addr.ip().to_ipv6_net() {
-                            if bind_range.contains(&ipv6_net) {
-                                crate::tproxy::tproxy_bind_src(
-                                    socket2::SockRef::from(&sock),
-                                    context.src_addr,
-                                )?;
-                                sock.set_reuseaddr(true)?;
-                            }
-                        }
+            if let InboundProtocol::TPROXY = inbound_proto {
+                if let Some(bind_src) =
+                    tcp_bind_range_src(outbound.bind_range.as_ref(), context.src_addr, sock_addr)
+                {
+                    // Only set SO_REUSEADDR on Linux (where IP_BIND_ADDRESS_NO_PORT defers
+                    // port selection to connect) or when binding an explicit non-zero port.
+                    // On FreeBSD/OpenBSD, setting SO_REUSEADDR before bind(ip:0) disables
+                    // INPLOOKUP_WILDCARD in in_pcbbind, allowing an already-connected
+                    // ephemeral port to be chosen and fail at connect() with EADDRINUSE.
+                    if cfg!(target_os = "linux") || bind_src.port() != 0 {
+                        sock.set_reuseaddr(true)?;
                     }
+                    crate::tproxy::tproxy_bind_src(SockRef::from(&sock), bind_src)?;
                 }
-
-                prepare_socket_bypass_mangle_for_addr(sock.as_raw_fd(), Some(sock_addr.ip()))
-                    .await?;
             }
 
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "macos"
+            ))]
             {
                 let _ = inbound_proto;
                 prepare_socket_bypass_mangle_for_addr(sock.as_raw_fd(), Some(sock_addr.ip()))
@@ -551,51 +551,47 @@ impl RouteTable {
 
             #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
             if let InboundProtocol::TPROXY = inbound_proto {
-                if let Some(bind_range) = &outbound.bind_range {
-                    if let Ok(ipv6_net) = context.src_addr.ip().to_ipv6_net() {
-                        if bind_range.contains(&ipv6_net) {
-                            // OpenBSD PF identifies the divert-to flow and the
-                            // bind_range upstream flow by the same 5-tuple when
-                            // the client's source port is reused. The server
-                            // reply then matches the divert-to state instead of
-                            // the upstream socket, so UDP source preservation
-                            // must keep the address but let the kernel choose
-                            // a fresh source port.
-                            #[cfg(target_os = "openbsd")]
-                            let bind_src =
-                                std::net::SocketAddr::new(context.src_addr.ip(), 0);
-                            #[cfg(not(target_os = "openbsd"))]
-                            let bind_src = context.src_addr;
-                            crate::tproxy::tproxy_bind_src(
-                                SockRef::from(&raw_sock),
-                                bind_src,
-                            )?;
+                if let Some(bind_src) = udp_bind_range_src(
+                    outbound.bind_range.as_ref(),
+                    context.src_addr,
+                    target_ip,
+                    use_ipv4,
+                ) {
+                    // Always bind port 0 for UDP source preservation so a single client
+                    // socket sending to multiple destinations never collides on EADDRINUSE
+                    // (and on OpenBSD PF divert-to doesn't collide with divert-reply 5-tuple).
+                    // Omit SO_REUSEADDR on BSD when port == 0 so in_pcbbind keeps
+                    // INPLOOKUP_WILDCARD active.
+                    if cfg!(target_os = "linux") || bind_src.port() != 0 {
+                        raw_sock.set_reuse_address(true)?;
+                    }
+                    crate::tproxy::tproxy_bind_src(SockRef::from(&raw_sock), bind_src)?;
 
-                            // OpenBSD's divert-reply delivery only reaches a
-                            // connected UDP socket. Keep the upstream socket
-                            // connected for the lifetime of this (source,
-                            // target) session when source preservation is on.
-                            #[cfg(target_os = "openbsd")]
-                            {
-                                let target = match &context.dst_addr {
-                                    TargetAddr::Ip(addr) => Some(*addr),
-                                    TargetAddr::Domain(_, _, Some(addr)) => Some(*addr),
-                                    _ => None,
-                                };
-                                if let Some(addr) = target {
-                                    raw_sock.connect(&socket2::SockAddr::from(
-                                        crate::tproxy::native_sockaddr(addr),
-                                    ))?;
-                                }
-                            }
+                    // OpenBSD's divert-reply delivery only reaches a connected UDP socket.
+                    // Keep the upstream socket connected for the lifetime of this
+                    // (source, target) session when source preservation is on.
+                    #[cfg(target_os = "openbsd")]
+                    {
+                        let target = match &context.dst_addr {
+                            TargetAddr::Ip(addr) => Some(*addr),
+                            TargetAddr::Domain(_, _, Some(addr)) => Some(*addr),
+                            _ => None,
+                        };
+                        if let Some(addr) = target {
+                            raw_sock.connect(&socket2::SockAddr::from(
+                                crate::tproxy::native_sockaddr(addr),
+                            ))?;
                         }
                     }
                 }
-
-                prepare_socket_bypass_mangle_for_addr(raw_sock.as_raw_fd(), target_ip).await?;
             }
 
-            #[cfg(target_os = "macos")]
+            #[cfg(any(
+                target_os = "linux",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "macos"
+            ))]
             {
                 let _ = inbound_proto;
                 prepare_socket_bypass_mangle_for_addr(raw_sock.as_raw_fd(), target_ip).await?;
@@ -634,96 +630,58 @@ impl RouteTable {
                 ))
             }
             "socks" | "socks5" => {
-                #[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
-                let socks_server = format!(
-                    "{}:{}",
-                    proxy_url.host_str().ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing proxy host")
-                    })?,
-                    proxy_url.port_or_known_default().ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing proxy port")
-                    })?
-                );
-
-                #[cfg(any(target_os = "openbsd", target_os = "macos"))]
-                let (backing_socket, socks_udp_bind, socks_ip) = {
-                    let socks_addr =
-                        resolve_target_addr(proxy_target_addr(proxy_url)?).await?;
-                    let socks_udp_bind = if socks_addr.is_ipv4() {
-                        "0.0.0.0:0".to_owned()
-                    } else {
-                        "[::]:0".to_owned()
-                    };
-                    let sock = if socks_addr.is_ipv4() {
-                        TcpSocket::new_v4()?
-                    } else {
-                        TcpSocket::new_v6()?
-                    };
-                    prepare_socket_bypass_mangle_for_addr(
-                        sock.as_raw_fd(),
-                        Some(socks_addr.ip()),
-                    )
-                    .await?;
-                    let backing =
-                        timeout(Duration::from_millis(TIMEOUT), sock.connect(socks_addr)).await??;
-                    (backing, socks_udp_bind, socks_addr.ip())
+                let socks_addr =
+                    native_socket_addr(resolve_target_addr(proxy_target_addr(proxy_url)?).await?);
+                let (tcp_sock, socks_udp_bind) = if socks_addr.is_ipv4() {
+                    (TcpSocket::new_v4()?, "0.0.0.0:0")
+                } else {
+                    (TcpSocket::new_v6()?, "[::]:0")
                 };
-                #[cfg(not(any(target_os = "openbsd", target_os = "macos")))]
-                let (backing_socket, socks_udp_bind) = (
-                    timeout(
-                        Duration::from_millis(TIMEOUT),
-                        TcpStream::connect(&socks_server),
-                    )
-                    .await??,
-                    rfor_bind_addr().await,
-                );
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "macos"
+                ))]
+                prepare_socket_bypass_mangle_for_addr(
+                    tcp_sock.as_raw_fd(),
+                    Some(socks_addr.ip()),
+                )
+                .await?;
+                let backing_socket = timeout(
+                    Duration::from_millis(TIMEOUT),
+                    tcp_sock.connect(socks_addr),
+                )
+                .await??;
 
-                #[cfg(target_os = "macos")]
-                let sock = {
-                    let out_udp = UdpSocket::bind(&socks_udp_bind).await?;
-                    prepare_socket_bypass_mangle_for_addr(out_udp.as_raw_fd(), Some(socks_ip))
-                        .await?;
-                    if proxy_url.username().is_empty() {
-                        let fut = socks_client::Socks5Datagram::use_socket(backing_socket, out_udp);
-                        timeout(Duration::from_millis(TIMEOUT), fut)
-                            .await?
-                            .map_err(to_io_err)?
-                    } else {
-                        let fut = socks_client::Socks5Datagram::use_socket_with_password(
-                            backing_socket,
-                            out_udp,
-                            proxy_url.username(),
-                            proxy_url.password().unwrap_or(""),
-                        );
-                        timeout(Duration::from_millis(TIMEOUT), fut)
-                            .await?
-                            .map_err(to_io_err)?
-                    }
-                };
+                let out_udp = UdpSocket::bind(socks_udp_bind).await?;
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "freebsd",
+                    target_os = "openbsd",
+                    target_os = "macos"
+                ))]
+                prepare_socket_bypass_mangle_for_addr(
+                    out_udp.as_raw_fd(),
+                    Some(socks_addr.ip()),
+                )
+                .await?;
 
-                #[cfg(not(target_os = "macos"))]
-                let sock = {
-                    #[cfg(target_os = "openbsd")]
-                    let _ = socks_ip;
-                    if proxy_url.username().is_empty() {
-                        let fut = socks_client::Socks5Datagram::bind(
-                            backing_socket,
-                            socks_udp_bind,
-                        );
-                        timeout(Duration::from_millis(TIMEOUT), fut)
-                            .await?
-                            .map_err(to_io_err)?
-                    } else {
-                        let fut = socks_client::Socks5Datagram::bind_with_password(
-                            backing_socket,
-                            socks_udp_bind,
-                            proxy_url.username(),
-                            proxy_url.password().unwrap_or(""),
-                        );
-                        timeout(Duration::from_millis(TIMEOUT), fut)
-                            .await?
-                            .map_err(to_io_err)?
-                    }
+                let sock = if proxy_url.username().is_empty() {
+                    let fut = socks_client::Socks5Datagram::use_socket(backing_socket, out_udp);
+                    timeout(Duration::from_millis(TIMEOUT), fut)
+                        .await?
+                        .map_err(to_io_err)?
+                } else {
+                    let fut = socks_client::Socks5Datagram::use_socket_with_password(
+                        backing_socket,
+                        out_udp,
+                        proxy_url.username(),
+                        proxy_url.password().unwrap_or(""),
+                    );
+                    timeout(Duration::from_millis(TIMEOUT), fut)
+                        .await?
+                        .map_err(to_io_err)?
                 };
                 Ok(Box::new(sock))
             }
@@ -767,54 +725,116 @@ fn proxy_target_addr(proxy_url: &Url) -> tokio::io::Result<TargetAddr> {
     }
 }
 
-async fn resolve_host_port(host: &str, port: u16) -> tokio::io::Result<SocketAddr> {
+async fn resolve_host_port(
+    host: &str,
+    port: u16,
+    disable_ipv6: bool,
+) -> tokio::io::Result<SocketAddr> {
     if let Some(ip) = parse_ip_literal(host) {
         return Ok(SocketAddr::new(ip, port));
     }
     tokio::net::lookup_host((host, port))
         .await?
-        .next()
+        .find(|addr| !disable_ipv6 || addr.is_ipv4())
         .ok_or_else(|| {
             std::io::Error::new(
                 std::io::ErrorKind::NotFound,
-                format!("DNS lookup returned no results for {}:{}", host, port),
+                format!("DNS lookup returned no matching results for {}:{}", host, port),
             )
         })
 }
 
 async fn resolve_target_addr(target: TargetAddr) -> tokio::io::Result<SocketAddr> {
-    let address = match target {
-        TargetAddr::Ip(addr) => {
-            if cfg!(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos")) {
-                addr
-            } else {
-                match get_settings().read().await.disable_ipv6 {
-                    false => addr.to_ipv6_sockaddr(),
-                    true => addr,
-                }
-            }
-        }
+    let disable_ipv6 = get_settings().read().await.disable_ipv6;
+    let raw = match target {
+        TargetAddr::Ip(addr) => addr,
         TargetAddr::Domain(domain, port, osock) => match osock {
             Some(sock) => sock,
-            None => {
-                let sock = resolve_host_port(domain.as_str(), port).await?;
-                if cfg!(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos")) {
-                    sock
-                } else {
-                    match get_settings().read().await.disable_ipv6 {
-                        false => sock.to_ipv6_sockaddr(),
-                        true => sock,
-                    }
-                }
-            }
+            None => resolve_host_port(domain.as_str(), port, disable_ipv6).await?,
         },
     };
 
-    Ok(if cfg!(any(target_os = "freebsd", target_os = "openbsd", target_os = "macos")) {
-        native_socket_addr(address)
+    if cfg!(any(
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "macos"
+    )) || disable_ipv6
+    {
+        Ok(native_socket_addr(raw))
     } else {
-        address
-    })
+        Ok(raw.to_ipv6_sockaddr())
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")),
+    allow(dead_code)
+)]
+fn udp_bind_range_src(
+    bind_range: Option<&IpRange<Ipv6Net>>,
+    src_addr: std::net::SocketAddr,
+    target_ip: Option<std::net::IpAddr>,
+    use_ipv4: bool,
+) -> Option<std::net::SocketAddr> {
+    let bind_range = bind_range?;
+    let src_is_v4 = sockaddr_is_ipv4(&src_addr);
+    // Socket family compatibility: AF_INET sockets only bind IPv4 sources, and
+    // BSD IPv6-only sockets (IPV6_V6ONLY=1) cannot bind IPv4-mapped sources.
+    if use_ipv4 && !src_is_v4 {
+        return None;
+    }
+    if cfg!(any(target_os = "freebsd", target_os = "openbsd")) && !use_ipv4 && src_is_v4 {
+        return None;
+    }
+    if let Some(dst_ip) = target_ip {
+        let dst_is_v4 = match dst_ip {
+            std::net::IpAddr::V4(_) => true,
+            std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_some(),
+        };
+        if src_is_v4 != dst_is_v4 {
+            return None;
+        }
+    }
+    let ipv6_net = src_addr.ip().to_ipv6_net().ok()?;
+    if !bind_range.contains(&ipv6_net) {
+        return None;
+    }
+    let zero_port = std::net::SocketAddr::new(src_addr.ip(), 0);
+    if use_ipv4 {
+        Some(native_socket_addr(zero_port))
+    } else {
+        Some(zero_port.to_ipv6_sockaddr())
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")),
+    allow(dead_code)
+)]
+fn tcp_bind_range_src(
+    bind_range: Option<&IpRange<Ipv6Net>>,
+    src_addr: std::net::SocketAddr,
+    dst_sock_addr: std::net::SocketAddr,
+) -> Option<std::net::SocketAddr> {
+    let bind_range = bind_range?;
+    // Source preservation is only valid when client and resolved target share
+    // the same IP family (accounting for IPv4-mapped IPv6).
+    if sockaddr_is_ipv4(&src_addr) != sockaddr_is_ipv4(&dst_sock_addr) {
+        return None;
+    }
+    let ipv6_net = src_addr.ip().to_ipv6_net().ok()?;
+    if !bind_range.contains(&ipv6_net) {
+        return None;
+    }
+    // Preserve only the client's source IP and let the kernel pick a fresh
+    // ephemeral source port (0). Reusing the client's original TCP source port
+    // collides with the inbound TPROXY / PF divert-to 5-tuple state and TIME_WAIT.
+    let zero_port = std::net::SocketAddr::new(src_addr.ip(), 0);
+    if dst_sock_addr.is_ipv4() {
+        Some(native_socket_addr(zero_port))
+    } else {
+        Some(zero_port.to_ipv6_sockaddr())
+    }
 }
 
 fn native_socket_addr(address: std::net::SocketAddr) -> std::net::SocketAddr {
@@ -951,67 +971,48 @@ pub trait ProxyDgram: Send + Sync {
 #[async_trait::async_trait]
 impl ProxyDgram for UdpSocket {
     async fn recv_from(&self, buf: &mut [u8]) -> tokio::io::Result<(usize, TargetAddr)> {
-        loop {
-            let ready = self
-                .ready(tokio::io::Interest::READABLE | tokio::io::Interest::ERROR)
-                .await?;
-            match self.try_recv_from(buf) {
-                Ok((0, addr)) => {
-                    if ready.is_read_closed() {
-                        return Ok((0, TargetAddr::Ip(addr)));
+        #[cfg(unix)]
+        {
+            use crate::tproxy::common::{recv_udp_msg, UdpRecvOutcome};
+            use std::os::unix::io::AsRawFd;
+            use tokio::io::Interest;
+
+            let eof_addr = || TargetAddr::Ip(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)));
+            loop {
+                let ready = self.ready(Interest::READABLE | Interest::ERROR).await?;
+                let try_interest = if ready.is_readable() || ready.is_read_closed() {
+                    Interest::READABLE
+                } else {
+                    Interest::ERROR
+                };
+                match self.try_io(try_interest, || recv_udp_msg(self.as_raw_fd(), buf)) {
+                    Ok(UdpRecvOutcome::Data(size, peer)) => {
+                        let addr = peer
+                            .or_else(|| self.peer_addr().ok())
+                            .unwrap_or_else(|| SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)));
+                        return Ok((size, TargetAddr::Ip(addr)));
                     }
-                    // Probe once to clear readiness after a single empty datagram;
-                    // a second immediate Ok((0, _)) confirms sticky EOF.
-                    match self.try_recv_from(buf) {
-                        Ok((0, eof_addr)) => return Ok((0, TargetAddr::Ip(eof_addr))),
-                        Ok((next_size, next_addr)) => {
-                            return Ok((next_size, TargetAddr::Ip(next_addr)));
+                    Ok(UdpRecvOutcome::ZeroAddressed) => continue,
+                    Ok(UdpRecvOutcome::Eof) => return Ok((0, eof_addr())),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if ready.is_read_closed() {
+                            return Ok((0, eof_addr()));
                         }
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                        Err(e) => return Err(e),
+                        continue;
                     }
+                    Err(e) => return Err(e),
                 }
-                Ok((size, addr)) => return Ok((size, TargetAddr::Ip(addr))),
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::InvalidInput && ready.is_read_closed() =>
-                {
-                    // On macOS/BSD, recvfrom() on a SHUT_RD / SS_DEFUNCT / SBS_CANTRCVMORE
-                    // UDP socket returns 0 bytes with an unpopulated sockaddr (AF_UNSPEC),
-                    // which std translates to InvalidInput. Surface that as a clean EOF.
-                    return Ok((
-                        0,
-                        TargetAddr::Ip(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))),
-                    ));
-                }
-                Err(e) => return Err(e),
             }
+        }
+        #[cfg(not(unix))]
+        {
+            let (size, addr) = self.recv_from(buf).await?;
+            Ok((size, TargetAddr::Ip(addr)))
         }
     }
 
     async fn send_to(&self, buf: &[u8], target: TargetAddr) -> tokio::io::Result<usize> {
-        let sock = match target {
-            TargetAddr::Ip(addr) => addr,
-            TargetAddr::Domain(domain, port, osock) => match osock {
-                Some(sock) => sock,
-                None => {
-                    let sock = resolve_host_port(domain.as_str(), port).await?;
-                    match get_settings().read().await.disable_ipv6 {
-                        false => sock.to_ipv6_sockaddr(),
-                        true => sock,
-                    }
-                }
-            },
-        };
-        let sock = if cfg!(any(
-            target_os = "freebsd",
-            target_os = "openbsd",
-            target_os = "macos"
-        )) {
-            native_socket_addr(sock)
-        } else {
-            sock
-        };
+        let sock = resolve_target_addr(target).await?;
         match self.send_to(buf, sock).await {
             Ok(size) => Ok(size),
             // OpenBSD rejects sendto(2) on a connected UDP socket. This path is
@@ -1081,35 +1082,66 @@ mod resolution_tests {
             }
             other => panic!("expected TargetAddr::Domain, got {:?}", other),
         }
+
+        assert_eq!(parse_ip_literal("::1"), Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert_eq!(parse_ip_literal("[::1]"), Some(IpAddr::V6(Ipv6Addr::LOCALHOST)));
+        assert_eq!(parse_ip_literal("proxy.example.com"), None);
     }
 
-    #[tokio::test]
-    async fn parse_ip_literal_and_resolve_host_port_handle_v4_and_v6_literals() {
-        assert_eq!(
-            parse_ip_literal("127.0.0.1"),
-            Some(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        );
-        assert_eq!(
-            parse_ip_literal("::1"),
-            Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
-        );
-        assert_eq!(
-            parse_ip_literal("[::1]"),
-            Some(IpAddr::V6(Ipv6Addr::LOCALHOST))
-        );
-        assert_eq!(parse_ip_literal("proxy.example.com"), None);
+    #[test]
+    fn tcp_bind_range_src_clears_client_port_and_normalizes_family() {
+        let mut range = IpRange::<Ipv6Net>::new();
+        range.add("::ffff:10.55.0.0/120".parse().unwrap());
+        range.add("fd00:55::/64".parse().unwrap());
 
+        // IPv4-mapped client -> native IPv4 destination socket (BSD / disable-ipv6)
+        let mapped_src: SocketAddr = "[::ffff:10.55.0.2]:54321".parse().unwrap();
+        let v4_dst: SocketAddr = "198.51.100.10:443".parse().unwrap();
         assert_eq!(
-            resolve_host_port("127.0.0.1", 1080).await.unwrap(),
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080)
+            tcp_bind_range_src(Some(&range), mapped_src, v4_dst),
+            Some("10.55.0.2:0".parse().unwrap())
+        );
+
+        // Native IPv4 client -> IPv4-mapped IPv6 destination socket (Linux dual-stack)
+        let v4_src: SocketAddr = "10.55.0.2:54321".parse().unwrap();
+        let mapped_dst: SocketAddr = "[::ffff:198.51.100.10]:443".parse().unwrap();
+        assert_eq!(
+            tcp_bind_range_src(Some(&range), v4_src, mapped_dst),
+            Some("[::ffff:10.55.0.2]:0".parse().unwrap())
+        );
+
+        // Native IPv6 client -> native IPv6 destination socket
+        let v6_src: SocketAddr = "[fd00:55::2]:54321".parse().unwrap();
+        let v6_dst: SocketAddr = "[2001:db8:50::1]:443".parse().unwrap();
+        assert_eq!(
+            tcp_bind_range_src(Some(&range), v6_src, v6_dst),
+            Some("[fd00:55::2]:0".parse().unwrap())
+        );
+
+        // Cross-family mismatch (e.g. IPv4 client with AAAA-resolved domain) skips bind
+        assert_eq!(tcp_bind_range_src(Some(&range), mapped_src, v6_dst), None);
+        assert_eq!(tcp_bind_range_src(Some(&range), v6_src, v4_dst), None);
+
+        // Out-of-range source IP skips bind
+        let outside_src: SocketAddr = "10.99.0.2:54321".parse().unwrap();
+        assert_eq!(tcp_bind_range_src(Some(&range), outside_src, v4_dst), None);
+
+        // UDP bind_range enforces same-family check and always uses ephemeral port 0
+        assert_eq!(
+            udp_bind_range_src(Some(&range), mapped_src, Some(v4_dst.ip()), true),
+            Some("10.55.0.2:0".parse().unwrap())
         );
         assert_eq!(
-            resolve_host_port("::1", 1080).await.unwrap(),
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1080)
+            udp_bind_range_src(Some(&range), v6_src, Some(v4_dst.ip()), true),
+            None
         );
         assert_eq!(
-            resolve_host_port("[::1]", 1080).await.unwrap(),
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 1080)
+            udp_bind_range_src(Some(&range), mapped_src, Some(v6_dst.ip()), false),
+            None
+        );
+        assert_eq!(
+            udp_bind_range_src(Some(&range), v6_src, Some(v6_dst.ip()), false),
+            Some("[fd00:55::2]:0".parse().unwrap())
         );
     }
 }
@@ -1143,12 +1175,15 @@ mod udp_dgram_tests {
     }
 
     #[tokio::test]
-    async fn udp_proxy_dgram_skips_single_empty_datagram_and_delivers_next() {
+    async fn udp_proxy_dgram_skips_consecutive_empty_datagrams_and_delivers_next() {
         let recv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let recv_addr = recv_sock.local_addr().unwrap();
         let send_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-        send_sock.send_to(b"", recv_addr).await.unwrap();
+        // Queue three back-to-back 0-byte datagrams before the real payload; none may be treated as EOF.
+        for _ in 0..3 {
+            send_sock.send_to(b"", recv_addr).await.unwrap();
+        }
         let follow_up = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(20)).await;
             send_sock.send_to(b"ok", recv_addr).await.unwrap();

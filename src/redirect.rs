@@ -41,8 +41,11 @@ mod linux_impl {
             None => TcpListener::bind(format!("{}:0", listen_addr)).await?,
         };
 
-        let port = listener.local_addr()?.port();
-        info!("redirect listen: {}", listener.local_addr()?);
+        let local_addr = listener.local_addr()?;
+        let port = local_addr.port();
+
+        let mut accept_task = tokio::spawn(accept_socket_loop(listener, local_addr));
+        cleanup_nat_iptables(&proxy_chain).unwrap_or(());
 
         if let Err(err) = set_nat_iptables(
             &proxy_chain,
@@ -55,26 +58,34 @@ mod linux_impl {
         .await
         {
             cleanup_nat_iptables(&proxy_chain).unwrap_or(());
+            accept_task.abort();
             return Err(err);
         }
 
-        tokio::select! {
-            _ = accept_socket_loop(listener) => {},
-            Err(err) = crate::utils::receive_signal() => {
-                cleanup_nat_iptables(&proxy_chain).unwrap_or(());
-                return Err(err);
-            },
-        };
+        info!("redirect listen: {}", local_addr);
 
-        Ok(())
+        let result = tokio::select! {
+            res = &mut accept_task => {
+                match res {
+                    Ok(()) => Ok(()),
+                    Err(err) => Err(anyhow::anyhow!("redirect task failed: {}", err)),
+                }
+            },
+            err = crate::utils::receive_signal() => err,
+        };
+        let cleanup_res = cleanup_nat_iptables(&proxy_chain)
+            .map_err(|e| anyhow::anyhow!("failed to clean redirect iptables rules: {}", e));
+        accept_task.abort();
+        cleanup_res?;
+        result
     }
 
-    async fn accept_socket_loop(listener: tokio::net::TcpListener) {
+    async fn accept_socket_loop(listener: tokio::net::TcpListener, listen_addr: SocketAddr) {
         loop {
             match listener.accept().await {
                 Ok((mut socket, peer_addr)) => {
                     tokio::spawn(async move {
-                        match handle_tcp(&mut socket, peer_addr).await {
+                        match handle_tcp(&mut socket, peer_addr, listen_addr).await {
                             Err(e) => {
                                 error!("{:#}", e);
                             }
@@ -87,7 +98,11 @@ mod linux_impl {
         }
     }
 
-    async fn handle_tcp(inbound: &mut tokio::net::TcpStream, peer_addr: SocketAddr) -> Result<()> {
+    async fn handle_tcp(
+        inbound: &mut tokio::net::TcpStream,
+        peer_addr: SocketAddr,
+        listen_addr: SocketAddr,
+    ) -> Result<()> {
         use crate::rules::{InboundProtocol, RouteContext, TargetAddr};
         use crate::utils::{is_valid_domain, transfer_tcp_with_initial_data};
 
@@ -129,6 +144,9 @@ mod linux_impl {
                 )
             }
         };
+        if crate::tproxy::is_self_listener_target(origin_addr, listen_addr) {
+            return Ok(());
+        }
 
         // DNS-over-TCP: sniff the queried domain so DNS traffic can be routed
         // with the regular domain rules.
@@ -285,31 +303,52 @@ mod linux_impl {
         Ok(())
     }
 
-    fn cleanup_nat_iptables(proxy_chain: &str) -> Result<(), Box<dyn std::error::Error>> {
-        let ipts = [
-            iptables::new(false).map_err(|e| format!("command iptables not found: {}", e))?,
-            iptables::new(true).map_err(|e| format!("command ip6tables not found: {}", e))?,
-        ];
-        let chains = ["OUTPUT", "PREROUTING"];
-        let table = "nat";
-
-        for chain in chains {
-            for ipt in &ipts {
-                // cleanup proxy chain
-                let rules = ipt.list(table, chain)?;
-
-                for rule in rules {
-                    if rule.contains(&format!("-j {}", proxy_chain)) {
-                        ipt.delete_all(
-                            table,
-                            chain,
-                            &rule.trim_start_matches(format!("-A {}", chain).as_str()),
-                        )?;
+    pub fn cleanup_nat_iptables(proxy_chain: &str) -> Result<(), Box<dyn std::error::Error>> {
+        for bin in ["iptables", "ip6tables"] {
+            for chain in ["OUTPUT", "PREROUTING"] {
+                let out = match std::process::Command::new(bin)
+                    .args(["--wait", "5", "-t", "nat", "-S", chain])
+                    .output()
+                {
+                    Ok(out) => out,
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::NotFound && bin == "ip6tables" =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(Box::new(err)),
+                };
+                if out.status.success() {
+                    let text = String::from_utf8_lossy(&out.stdout);
+                    let prefix = format!("-A {} ", chain);
+                    for line in text.lines() {
+                        if let Some(rest) = line.strip_prefix(&prefix) {
+                            let rule_args: Vec<&str> = rest.split_whitespace().collect();
+                            if rule_args.windows(2).any(|w| w == ["-j", proxy_chain]) {
+                                while std::process::Command::new(bin)
+                                    .args(["--wait", "5", "-t", "nat", "-D", chain])
+                                    .args(&rule_args)
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status()
+                                    .map(|s| s.success())
+                                    .unwrap_or(false)
+                                {}
+                            }
+                        }
                     }
                 }
-                ipt.flush_chain(table, proxy_chain).unwrap_or(());
-                ipt.delete_chain(table, proxy_chain).unwrap_or(());
             }
+            let _ = std::process::Command::new(bin)
+                .args(["--wait", "5", "-t", "nat", "-F", proxy_chain])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::process::Command::new(bin)
+                .args(["--wait", "5", "-t", "nat", "-X", proxy_chain])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
 
         Ok(())
@@ -317,7 +356,7 @@ mod linux_impl {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::redirect_worker;
+pub use linux_impl::{cleanup_nat_iptables, redirect_worker};
 
 #[cfg(not(target_os = "linux"))]
 pub async fn redirect_worker() -> anyhow::Result<()> {

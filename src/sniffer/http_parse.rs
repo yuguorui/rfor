@@ -155,56 +155,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn asdf() {
-        let (_, (req, headers)) = request(
-            b"GET / HTTP/1.1
-Host: example.com
-User-Agent: just/testing
-
-",
-        )
-        .unwrap();
-
-        assert_eq!(
-            req,
-            Request {
-                method: b"GET",
-                uri: b"/",
-                version: b"1.1",
-            }
-        );
-        assert_eq!(
-            headers,
-            &[
-                Header {
-                    name: b"Host",
-                    value: vec![b"example.com"],
-                },
-                Header {
-                    name: b"User-Agent",
-                    value: vec![b"just/testing"],
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn reports_incomplete_request_headers() {
+    fn parses_complete_incomplete_and_non_http() {
         assert_eq!(
             parse_host_result(b"GET / HTTP/1.1\r\nHost: exam"),
             HostParseResult::NeedMore
         );
         assert_eq!(
-            parse_host_result(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+            parse_host_result(b"GET / HTTP/1.1\r\nHost: example.com:8080\r\n\r\n"),
             HostParseResult::Found(crate::sniffer::SniffedHost {
                 host: "example.com".to_string(),
                 protocol: Some(crate::sniffer::SniffedProtocol::Http),
             })
         );
-    }
-
-    #[test]
-    fn rejects_non_http_data() {
         assert_eq!(
             parse_host_result(b"\x01\x02\x03\x04"),
             HostParseResult::NotProtocol

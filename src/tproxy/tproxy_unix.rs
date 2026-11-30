@@ -7,9 +7,7 @@ use tracing::{error, info, warn, debug};
 
 use crate::{rules::prepare_socket_bypass_mangle, utils::ToV6SockAddr, get_settings};
 use crate::stats::UDP_STATS;
-use std::{collections::hash_map, mem::MaybeUninit, sync::Arc, time::Instant};
-#[cfg(target_os = "linux")]
-use std::os::fd::BorrowedFd;
+use std::{collections::hash_map, sync::Arc, time::Instant};
 
 use super::common;
 use super::common::{canonical_ipv6, is_udp_peer_closed, unmap_ipv4_mapped};
@@ -27,20 +25,6 @@ const IP_RECVDSTPORT: i32 = 33;
 #[cfg(target_os = "openbsd")]
 const IPV6_RECVDSTPORT: i32 = 64;
 
-#[cfg(target_os = "linux")]
-fn setup_iptransparent_opts(sock: &SockRef) -> std::io::Result<()> {
-    use nix::sys::socket::sockopt::IpTransparent;
-    use nix::sys::socket::{self};
-    use std::os::fd::AsRawFd;
-
-    // SockRef implements AsRawFd but not AsFd, so we need to wrap with BorrowedFd
-    // SAFETY: The fd is valid for the lifetime of sock
-    let fd = unsafe { BorrowedFd::borrow_raw(sock.as_raw_fd()) };
-    socket::setsockopt(&fd, IpTransparent, &true)?;
-    Ok(())
-}
-
-#[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
 fn setup_sockopt_int(fd: i32, level: i32, option: i32, value: i32) -> std::io::Result<()> {
     let ret = unsafe {
         nix::libc::setsockopt(
@@ -58,325 +42,227 @@ fn setup_sockopt_int(fd: i32, level: i32, option: i32, value: i32) -> std::io::R
     }
 }
 
-#[cfg(target_os = "openbsd")]
 fn setup_iptransparent_opts(sock: &SockRef) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
-
-    setup_sockopt_int(sock.as_raw_fd(), nix::libc::SOL_SOCKET, nix::libc::SO_BINDANY, 1)
-}
-
-#[cfg(target_os = "freebsd")]
-fn setup_iptransparent_opts(sock: &SockRef) -> std::io::Result<()> {
-    use std::os::unix::io::AsRawFd;
-
-    let local_addr = sock.local_addr()?.as_socket().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::Unsupported, "socket has no IP address")
-    })?;
-    let (level, option) = match local_addr.ip() {
-        std::net::IpAddr::V4(_) => (nix::libc::IPPROTO_IP, nix::libc::IP_BINDANY),
-        std::net::IpAddr::V6(_) => (nix::libc::IPPROTO_IPV6, nix::libc::IPV6_BINDANY),
-    };
-    setup_sockopt_int(sock.as_raw_fd(), level, option, 1)
-}
-
-fn setup_udpsock_opts(sock: &tokio::net::UdpSocket) -> Result<()> {
-    use std::os::unix::io::AsRawFd;
-
-    setup_iptransparent_opts(&SockRef::from(sock))?;
-
-    #[cfg(target_os = "openbsd")]
-    let optret = {
-        let fd = sock.as_raw_fd();
-        match sock.local_addr()?.ip() {
-            std::net::IpAddr::V4(_) => {
-                setup_sockopt_int(fd, nix::libc::IPPROTO_IP, nix::libc::IP_RECVDSTADDR, 1)?;
-                setup_sockopt_int(fd, nix::libc::IPPROTO_IP, IP_RECVDSTPORT, 1)?;
-                0
-            }
-            std::net::IpAddr::V6(_) => {
-                setup_sockopt_int(
-                    fd,
-                    nix::libc::IPPROTO_IPV6,
-                    nix::libc::IPV6_RECVPKTINFO,
-                    1,
-                )?;
-                setup_sockopt_int(fd, nix::libc::IPPROTO_IPV6, IPV6_RECVDSTPORT, 1)?;
-                0
-            }
-        }
-    };
+    let fd = sock.as_raw_fd();
 
     #[cfg(target_os = "linux")]
-    let optret = match sock.local_addr()?.ip() {
-        std::net::IpAddr::V4(_) => unsafe {
-            nix::libc::setsockopt(
-                sock.as_raw_fd(),
-                nix::libc::SOL_IP,
-                nix::libc::IP_RECVORIGDSTADDR,
-                &1 as *const _ as *const std::ffi::c_void,
-                std::mem::size_of::<i32>() as u32,
-            )
-        },
-        std::net::IpAddr::V6(_) => unsafe {
-            // set both ipv4 and ipv6 for compatibility
-            let r = nix::libc::setsockopt(
-                sock.as_raw_fd(),
-                nix::libc::SOL_IP,
-                nix::libc::IP_RECVORIGDSTADDR,
-                &1 as *const _ as *const std::ffi::c_void,
-                std::mem::size_of::<i32>() as u32,
-            );
-
-            if r != 0 {
-                r
-            } else {
-                nix::libc::setsockopt(
-                    sock.as_raw_fd(),
-                    nix::libc::SOL_IPV6,
-                    nix::libc::IPV6_RECVORIGDSTADDR,
-                    &1 as *const _ as *const std::ffi::c_void,
-                    std::mem::size_of::<i32>() as u32,
-                )
-            }
-        },
-    };
-
-    #[cfg(target_os = "freebsd")]
-    let optret = {
-        let fd = sock.as_raw_fd();
-        match sock.local_addr()?.ip() {
-            std::net::IpAddr::V4(_) => {
-                setup_sockopt_int(fd, nix::libc::IPPROTO_IP, nix::libc::IP_ORIGDSTADDR, 1)?;
-                0
-            }
-            std::net::IpAddr::V6(_) => {
-                // A dual-stack listener receives IPv4-mapped datagrams as well.
-                // Enable both options; the kernel ignores the one that does not
-                // apply to the packet's address family.
-                setup_sockopt_int(
-                    fd,
-                    nix::libc::IPPROTO_IPV6,
-                    nix::libc::IPV6_ORIGDSTADDR,
-                    1,
-                )?;
-                let _ = setup_sockopt_int(fd, nix::libc::IPPROTO_IP, nix::libc::IP_ORIGDSTADDR, 1);
-                0
+    {
+        setup_sockopt_int(fd, nix::libc::SOL_IP, nix::libc::IP_TRANSPARENT, 1)?;
+        if let Err(err) = setup_sockopt_int(fd, nix::libc::SOL_IPV6, nix::libc::IPV6_TRANSPARENT, 1)
+        {
+            if err.raw_os_error() != Some(nix::libc::ENOPROTOOPT) {
+                return Err(err);
             }
         }
-    };
+        return Ok(());
+    }
 
-    if optret < 0 {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "failed to set IP_RECVORIGDSTADDR.",
-        )
-        .into());
+    #[cfg(target_os = "openbsd")]
+    return setup_sockopt_int(fd, nix::libc::SOL_SOCKET, nix::libc::SO_BINDANY, 1);
+
+    #[cfg(target_os = "freebsd")]
+    {
+        let local_addr = sock.local_addr()?.as_socket().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::Unsupported, "socket has no IP address")
+        })?;
+        let (level, option) = match local_addr.ip() {
+            std::net::IpAddr::V4(_) => (nix::libc::IPPROTO_IP, nix::libc::IP_BINDANY),
+            std::net::IpAddr::V6(_) => (nix::libc::IPPROTO_IPV6, nix::libc::IPV6_BINDANY),
+        };
+        setup_sockopt_int(fd, level, option, 1)
+    }
+}
+
+fn setup_udp_orig_dst_opts(fd: i32, is_ipv6: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        setup_sockopt_int(fd, nix::libc::SOL_IP, nix::libc::IP_RECVORIGDSTADDR, 1)?;
+        if is_ipv6 {
+            setup_sockopt_int(fd, nix::libc::SOL_IPV6, nix::libc::IPV6_RECVORIGDSTADDR, 1)?;
+        }
+    }
+    #[cfg(target_os = "freebsd")]
+    if is_ipv6 {
+        setup_sockopt_int(fd, nix::libc::IPPROTO_IPV6, nix::libc::IPV6_ORIGDSTADDR, 1)?;
+        let _ = setup_sockopt_int(fd, nix::libc::IPPROTO_IP, nix::libc::IP_ORIGDSTADDR, 1);
+    } else {
+        setup_sockopt_int(fd, nix::libc::IPPROTO_IP, nix::libc::IP_ORIGDSTADDR, 1)?;
+    }
+    #[cfg(target_os = "openbsd")]
+    if is_ipv6 {
+        setup_sockopt_int(fd, nix::libc::IPPROTO_IPV6, nix::libc::IPV6_RECVPKTINFO, 1)?;
+        setup_sockopt_int(fd, nix::libc::IPPROTO_IPV6, IPV6_RECVDSTPORT, 1)?;
+    } else {
+        setup_sockopt_int(fd, nix::libc::IPPROTO_IP, nix::libc::IP_RECVDSTADDR, 1)?;
+        setup_sockopt_int(fd, nix::libc::IPPROTO_IP, IP_RECVDSTPORT, 1)?;
     }
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-async fn bind_tcp_listener(listen_addr: &str) -> Result<TcpListener> {
-    let listener = TcpListener::bind(listen_addr)
-        .await
-        .context("failed to bind tcp listener")?;
-    setup_iptransparent_opts(&SockRef::from(&listener)).context("failed to set IP_TRANSPARENT")?;
-    Ok(listener)
-}
+fn new_tproxy_listener_socket(
+    addr: std::net::SocketAddr,
+    sock_type: socket2::Type,
+) -> Result<socket2::Socket> {
+    use socket2::{Domain, Socket};
 
-#[cfg(target_os = "freebsd")]
-async fn bind_tcp_listener(listen_addr: &str) -> Result<TcpListener> {
-    use std::net::SocketAddr;
-    use std::os::unix::io::AsRawFd;
-    use tokio::net::TcpSocket;
-
-    let addr: SocketAddr = listen_addr.parse().context("invalid tproxy-listen address")?;
-    let socket = if addr.is_ipv4() {
-        TcpSocket::new_v4()?
-    } else {
-        let socket = TcpSocket::new_v6()?;
-        setup_sockopt_int(
-            socket.as_raw_fd(),
-            nix::libc::IPPROTO_IPV6,
-            nix::libc::IPV6_V6ONLY,
-            1,
-        )?;
-        socket
-    };
-    setup_iptransparent_opts(&SockRef::from(&socket)).context("failed to set IP_BINDANY")?;
-    socket.set_reuseaddr(true)?;
-    socket.bind(addr)?;
-    Ok(socket.listen(1024)?)
-}
-
-#[cfg(target_os = "openbsd")]
-async fn bind_tcp_listener(listen_addr: &str) -> Result<TcpListener> {
-    use socket2::{Domain, Type};
-    use std::net::SocketAddr;
-
-    let addr: SocketAddr = listen_addr.parse().context("invalid tproxy-listen address")?;
-    let domain = if addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-    let socket = socket2::Socket::new(domain, Type::STREAM, None)?;
+    let socket = Socket::new(Domain::for_address(addr), sock_type, None)?;
     socket.set_nonblocking(true)?;
     socket.set_reuse_address(true)?;
+    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
     if addr.is_ipv6() {
         socket.set_only_v6(true)?;
     }
-    setup_iptransparent_opts(&SockRef::from(&socket)).context("failed to set SO_BINDANY")?;
+    setup_iptransparent_opts(&SockRef::from(&socket))
+        .context("failed to set transparent socket option")?;
+    Ok(socket)
+}
+
+fn bind_tcp_listener(addr: std::net::SocketAddr) -> Result<TcpListener> {
+    let socket = new_tproxy_listener_socket(addr, socket2::Type::STREAM)?;
     socket.bind(&SockAddr::from(addr))?;
     socket.listen(1024)?;
-    let listener: std::net::TcpListener = socket.into();
-    Ok(TcpListener::from_std(listener)?)
+    Ok(TcpListener::from_std(socket.into())?)
 }
 
-#[cfg(target_os = "linux")]
-async fn bind_udp_listener(listen_addr: &str) -> Result<UdpSocket> {
-    Ok(UdpSocket::bind(listen_addr).await?)
-}
+fn bind_udp_listener(addr: std::net::SocketAddr) -> Result<UdpSocket> {
+    use std::os::unix::io::AsRawFd;
 
-#[cfg(target_os = "freebsd")]
-async fn bind_udp_listener(listen_addr: &str) -> Result<UdpSocket> {
-    use socket2::{Domain, Type};
-    use std::net::SocketAddr;
-
-    let addr: SocketAddr = listen_addr.parse().context("invalid tproxy-listen address")?;
-    let socket = if addr.is_ipv4() {
-        socket2::Socket::new(Domain::IPV4, Type::DGRAM, None)?
-    } else {
-        let socket = socket2::Socket::new(Domain::IPV6, Type::DGRAM, None)?;
-        socket.set_only_v6(true)?;
-        socket
-    };
-    socket.set_nonblocking(true)?;
-    setup_iptransparent_opts(&SockRef::from(&socket))?;
-    socket.set_reuse_address(true)?;
+    let socket = new_tproxy_listener_socket(addr, socket2::Type::DGRAM)?;
+    setup_udp_orig_dst_opts(socket.as_raw_fd(), addr.is_ipv6())
+        .context("failed to set UDP original-destination option")?;
     socket.bind(&SockAddr::from(addr))?;
-    let socket: std::net::UdpSocket = socket.into();
-    Ok(UdpSocket::from_std(socket)?)
+    Ok(UdpSocket::from_std(socket.into())?)
 }
 
-#[cfg(target_os = "openbsd")]
-async fn bind_udp_listener(listen_addr: &str) -> Result<UdpSocket> {
-    use socket2::{Domain, Type};
-    use std::net::SocketAddr;
-
-    let addr: SocketAddr = listen_addr.parse().context("invalid tproxy-listen address")?;
-    let domain = if addr.is_ipv4() {
-        Domain::IPV4
-    } else {
-        Domain::IPV6
-    };
-    let socket = socket2::Socket::new(domain, Type::DGRAM, None)?;
-    socket.set_nonblocking(true)?;
-    socket.set_reuse_address(true)?;
-    if addr.is_ipv6() {
-        socket.set_only_v6(true)?;
-    }
-    socket.bind(&SockAddr::from(addr))?;
-    let socket: std::net::UdpSocket = socket.into();
-    Ok(UdpSocket::from_std(socket)?)
-}
-
-fn listener_addrs(listen_addr: &str, disable_ipv6: bool) -> Result<Vec<String>> {
+fn parse_tproxy_listen(listen_addr: &str) -> Result<std::net::SocketAddr> {
     let address: std::net::SocketAddr = listen_addr
         .parse()
         .context("invalid tproxy-listen address")?;
-
-    #[cfg(not(target_os = "openbsd"))]
-    let _ = disable_ipv6;
-
-    #[cfg(target_os = "openbsd")]
-    {
-        // PF divert-to addresses the loopback socket explicitly. The
-        // configured address is therefore only used for its port.
-        let port = address.port();
-        let mut addrs = vec![format!("127.0.0.1:{port}")];
-        if !disable_ipv6 {
-            addrs.push(format!("[::1]:{port}"));
-        }
-        return Ok(addrs);
+    if address.port() == 0 {
+        return Err(anyhow!("tproxy-listen port must not be 0"));
     }
+    Ok(address)
+}
 
-    #[cfg(not(target_os = "openbsd"))]
-    {
-        #[cfg(target_os = "freebsd")]
-        if address.is_ipv6() && address.ip().is_unspecified() {
-            let port = address.port();
-            return Ok(vec![
-                format!("0.0.0.0:{port}"),
-                format!("[::]:{port}"),
-            ]);
+fn listener_addrs(listen_addr: &str, disable_ipv6: bool) -> Result<Vec<std::net::SocketAddr>> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+    let address = parse_tproxy_listen(listen_addr)?;
+    let port = address.port();
+
+    if cfg!(target_os = "openbsd") {
+        // PF divert-to addresses the loopback socket explicitly; only the port is used.
+        let mut addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)];
+        if !disable_ipv6 {
+            addrs.push(SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port));
         }
-
-        #[cfg(not(target_os = "freebsd"))]
-        let _ = address;
-
-        Ok(vec![listen_addr.to_owned()])
+        Ok(addrs)
+    } else if cfg!(target_os = "freebsd") && address.is_ipv6() && address.ip().is_unspecified() {
+        let mut addrs = vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)];
+        if !disable_ipv6 {
+            addrs.push(SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port));
+        }
+        Ok(addrs)
+    } else {
+        let _ = (disable_ipv6, port);
+        Ok(vec![address])
     }
 }
 
 pub async fn tproxy_worker() -> Result<()> {
-    if get_settings().read().await.tproxy_listen.is_none() {
-        return Ok(());
+    let (listen_addr, udp_enable, disable_ipv6, udp_max_sessions) = {
+        let settings = get_settings().read().await;
+        let Some(listen_addr) = settings.tproxy_listen.clone() else {
+            return Ok(());
+        };
+        (
+            listen_addr,
+            settings.udp_enable,
+            settings.disable_ipv6,
+            settings.udp_max_sessions,
+        )
+    };
+    let parsed_listen = parse_tproxy_listen(&listen_addr)?;
+
+    // Bind and configure all listeners before installing firewall rules so
+    // diverted packets never hit an unbound port during startup.
+    let mut listeners = Vec::new();
+    for address in listener_addrs(&listen_addr, disable_ipv6)? {
+        let tcp = bind_tcp_listener(address)?;
+        let udp = if udp_enable {
+            Some(bind_udp_listener(address)?)
+        } else {
+            None
+        };
+        listeners.push((address, tcp, udp));
     }
 
-    if let Err(err) = environment_setup().await {
+    if let Err(err) = environment_setup(parsed_listen).await {
         clean_environment().await.unwrap_or(());
         return Err(err);
     }
 
-    // Keep every fallible step after environment_setup inside this block so
-    // the environment is cleaned on every normal error path, not only on a
-    // listener task error or signal.
-    let result = async {
-        let (listen_addr, udp_enable, disable_ipv6) = {
-            let settings = get_settings().read().await;
-            let Some(listen_addr) = settings.tproxy_listen.clone() else {
-                return Ok(());
-            };
-            (listen_addr, settings.udp_enable, settings.disable_ipv6)
-        };
-        info!("tproxy listen: {}", listen_addr);
-
-        let mut tasks = tokio::task::JoinSet::new();
-        for address in listener_addrs(&listen_addr, disable_ipv6)? {
-            let tcp_addr = address.clone();
-            tasks.spawn(async move { accept_socket_loop(&tcp_addr).await });
-            if udp_enable {
-                let udp_addr = address;
-                tasks.spawn(async move { udp_socket_loop(&udp_addr).await });
-            }
-        }
-
-        tokio::select! {
-            result = async {
-                loop {
-                    match tasks.join_next().await {
-                        Some(Ok(Ok(()))) => continue,
-                        Some(Ok(Err(err))) => break Err(err),
-                        Some(Err(err)) => {
-                            break Err(anyhow!("tproxy task failed: {}", err))
-                        }
-                        None => break Ok(()),
-                    }
-                }
-            } => result,
-            err = crate::utils::receive_signal() => err,
+    let mut tasks = tokio::task::JoinSet::new();
+    for (address, tcp, udp) in listeners {
+        tasks.spawn(accept_socket_loop(tcp, address));
+        if let Some(udp) = udp {
+            tasks.spawn(udp_socket_loop(udp, address, udp_max_sessions));
         }
     }
-    .await;
+    info!("tproxy listen: {}", listen_addr);
 
-    clean_environment().await?;
+    let result = tokio::select! {
+        result = async {
+            loop {
+                match tasks.join_next().await {
+                    Some(Ok(Ok(()))) => continue,
+                    Some(Ok(Err(err))) => break Err(err),
+                    Some(Err(err)) => {
+                        break Err(anyhow!("tproxy task failed: {}", err))
+                    }
+                    None => break Ok(()),
+                }
+            }
+        } => result,
+        err = crate::utils::receive_signal() => err,
+    };
+
+    let cleanup_res = clean_environment().await;
+    tasks.abort_all();
+    cleanup_res?;
     result
 }
 
-async fn accept_socket_loop(listen_addr: &str) -> Result<()> {
-    let listener = bind_tcp_listener(listen_addr).await?;
+pub(crate) fn is_self_listener_target(
+    target: std::net::SocketAddr,
+    listen_addr: std::net::SocketAddr,
+) -> bool {
+    let canonical = |ip: std::net::IpAddr| match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(std::net::IpAddr::V6(v6)),
+        v4 => v4,
+    };
+    if target.port() != listen_addr.port() {
+        return false;
+    }
+    let target_ip = canonical(target.ip());
+    let listen_ip = canonical(listen_addr.ip());
+    if listen_ip.is_unspecified() {
+        target_ip.is_loopback()
+            || target_ip.is_unspecified()
+            || is_local_ip(target_ip).unwrap_or(false)
+    } else {
+        target_ip == listen_ip
+    }
+}
 
+async fn accept_socket_loop(
+    listener: TcpListener,
+    listen_addr: std::net::SocketAddr,
+) -> Result<()> {
     loop {
         match listener.accept().await {
             Ok((mut socket, peer_addr)) => {
@@ -388,6 +274,13 @@ async fn accept_socket_loop(listen_addr: &str) -> Result<()> {
                             return;
                         }
                     };
+                    if is_self_listener_target(local_addr, listen_addr) {
+                        debug!(
+                            "tproxy tcp: dropping direct connection to listener itself ({} -> {})",
+                            peer_addr, local_addr
+                        );
+                        return;
+                    }
                     if let Err(e) = handle_tcp(&mut socket, peer_addr, local_addr).await {
                         error!(
                             "TCP connection failed: {} -> {}, error: {:#}",
@@ -403,79 +296,97 @@ async fn accept_socket_loop(listen_addr: &str) -> Result<()> {
 
 fn parse_sockaddr_storage(
     sockaddr_storage: &nix::libc::sockaddr_storage,
+    namelen: nix::libc::socklen_t,
 ) -> std::io::Result<std::net::SocketAddr> {
-    unsafe {
-        socket2::SockAddr::new(
-            *sockaddr_storage,
-            std::mem::size_of_val(sockaddr_storage) as _,
-        )
+    if namelen == 0
+        || (namelen as usize) > std::mem::size_of::<nix::libc::sockaddr_storage>()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid msg_namelen: {namelen}"),
+        ));
     }
-    .as_socket()
-    .ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "failed to parse sockaddr_storage.",
-        )
-    })
+    unsafe { socket2::SockAddr::new(*sockaddr_storage, namelen) }
+        .as_socket()
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "failed to parse sockaddr_storage.",
+            )
+        })
 }
 
 #[cfg(not(target_os = "openbsd"))]
 fn parse_cmsg_orig_dst_addr(msghdr: &nix::libc::msghdr) -> std::io::Result<std::net::SocketAddr> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
-    let cmsgptr = unsafe { nix::libc::CMSG_FIRSTHDR(msghdr) };
+    let min_hdr_len = unsafe { nix::libc::CMSG_LEN(0) as usize };
+    let v4_min_len = unsafe {
+        nix::libc::CMSG_LEN(std::mem::size_of::<nix::libc::sockaddr_in>() as u32) as usize
+    };
+    let v6_min_len = unsafe {
+        nix::libc::CMSG_LEN(std::mem::size_of::<nix::libc::sockaddr_in6>() as u32) as usize
+    };
+
+    let mut cmsgptr = unsafe { nix::libc::CMSG_FIRSTHDR(msghdr) };
     if cmsgptr.is_null() {
         return Err(std::io::Error::new(
-            std::io::ErrorKind::Other,
+            std::io::ErrorKind::InvalidData,
             "no control message is valid.",
         ));
     }
 
-    loop {
+    while !cmsgptr.is_null() {
         let header = unsafe { &*cmsgptr };
         let cmsg_len = header.cmsg_len as usize;
+        if cmsg_len < min_hdr_len {
+            break;
+        }
         let cmsg_data = unsafe { nix::libc::CMSG_DATA(cmsgptr) } as *const nix::libc::c_uchar;
 
         if header.cmsg_level == nix::libc::IPPROTO_IP
             && header.cmsg_type == nix::libc::IP_ORIGDSTADDR
-            && cmsg_len
-                >= unsafe {
-                    nix::libc::CMSG_LEN(std::mem::size_of::<nix::libc::sockaddr_in>() as u32)
-                        as usize
-                }
+            && cmsg_len >= v4_min_len
         {
             // SAFETY: cmsg_data points to a sufficiently large sockaddr_in in the
             // control buffer, as checked above. read_unaligned avoids assuming
             // CMSG_DATA's alignment.
-            let addr = unsafe { std::ptr::read_unaligned(cmsg_data as *const nix::libc::sockaddr_in) };
+            let addr =
+                unsafe { std::ptr::read_unaligned(cmsg_data as *const nix::libc::sockaddr_in) };
             let ip = Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr));
             let port = u16::from_be(addr.sin_port);
+            if port == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "original IPv4 destination port is 0.",
+                ));
+            }
             return Ok(SocketAddr::new(IpAddr::V4(ip), port).to_ipv6_sockaddr());
         }
 
         if header.cmsg_level == nix::libc::IPPROTO_IPV6
             && header.cmsg_type == nix::libc::IPV6_ORIGDSTADDR
-            && cmsg_len
-                >= unsafe {
-                    nix::libc::CMSG_LEN(std::mem::size_of::<nix::libc::sockaddr_in6>() as u32)
-                        as usize
-                }
+            && cmsg_len >= v6_min_len
         {
             // SAFETY: same as above, for sockaddr_in6.
-            let addr = unsafe { std::ptr::read_unaligned(cmsg_data as *const nix::libc::sockaddr_in6) };
+            let addr =
+                unsafe { std::ptr::read_unaligned(cmsg_data as *const nix::libc::sockaddr_in6) };
             let ip = Ipv6Addr::from(addr.sin6_addr.s6_addr);
             let port = u16::from_be(addr.sin6_port);
+            if port == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "original IPv6 destination port is 0.",
+                ));
+            }
             return Ok(SocketAddr::new(IpAddr::V6(ip), port).to_ipv6_sockaddr());
         }
 
-        let cmsgptr = unsafe { nix::libc::CMSG_NXTHDR(msghdr, cmsgptr) };
-        if cmsgptr.is_null() {
-            break;
-        }
+        cmsgptr = unsafe { nix::libc::CMSG_NXTHDR(msghdr, cmsgptr) };
     }
 
     Err(std::io::Error::new(
-        std::io::ErrorKind::Other,
+        std::io::ErrorKind::InvalidData,
         "no target sockaddr received.",
     ))
 }
@@ -486,6 +397,7 @@ fn parse_openbsd_orig_dst_addr(
 ) -> std::io::Result<std::net::SocketAddr> {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+    let min_hdr_len = unsafe { nix::libc::CMSG_LEN(0) as usize };
     let mut ipv4 = None;
     let mut ipv4_port = None;
     let mut ipv6 = None;
@@ -495,6 +407,9 @@ fn parse_openbsd_orig_dst_addr(
     while !cmsgptr.is_null() {
         let header = unsafe { &*cmsgptr };
         let cmsg_len = header.cmsg_len as usize;
+        if cmsg_len < min_hdr_len {
+            break;
+        }
         let data = unsafe { nix::libc::CMSG_DATA(cmsgptr) } as *const nix::libc::c_uchar;
 
         if header.cmsg_level == nix::libc::IPPROTO_IP
@@ -533,82 +448,164 @@ fn parse_openbsd_orig_dst_addr(
     }
 
     if let (Some(addr), Some(port)) = (ipv4, ipv4_port) {
+        if port == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OpenBSD original IPv4 destination port is 0.",
+            ));
+        }
         return Ok(SocketAddr::new(IpAddr::V4(addr), port));
     }
     if let (Some(addr), Some(port)) = (ipv6, ipv6_port) {
+        if port == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "OpenBSD original IPv6 destination port is 0.",
+            ));
+        }
         return Ok(SocketAddr::new(IpAddr::V6(addr), port));
     }
 
     Err(std::io::Error::new(
-        std::io::ErrorKind::Other,
+        std::io::ErrorKind::InvalidData,
         "no OpenBSD original destination address/port received.",
     ))
 }
 
-/// recvmsg wrapper for tproxy, which returns the source and target sockaddr of the packet.
-fn recvmsg_wrapper(
-    fd: i32,
-    buffer: &mut [u8],
-) -> std::io::Result<(usize, std::net::SocketAddr, std::net::SocketAddr)> {
-    let mut iovec_buffer = nix::libc::iovec {
-        iov_base: buffer.as_mut_ptr() as *mut nix::libc::c_void,
-        iov_len: buffer.len(),
-    };
-    let mut control = [0 as u8; 0x200];
-    let mut source_storage = MaybeUninit::<nix::libc::sockaddr_storage>::uninit();
-    let mut msghdr = unsafe { std::mem::zeroed::<nix::libc::msghdr>() };
-    msghdr.msg_name = source_storage.as_mut_ptr() as *mut nix::libc::c_void;
-    msghdr.msg_namelen = std::mem::size_of::<nix::libc::sockaddr_storage>() as u32;
-    msghdr.msg_iov = &mut iovec_buffer;
-    msghdr.msg_iovlen = 1;
-    msghdr.msg_control = control.as_mut_ptr() as *mut nix::libc::c_void;
-    msghdr.msg_controllen = control.len() as _;
-    msghdr.msg_flags = 0;
+#[derive(Debug, PartialEq, Eq)]
+enum RecvMsgOutcome {
+    Packet {
+        size: usize,
+        source: std::net::SocketAddr,
+        target: std::net::SocketAddr,
+    },
+    /// Drained a batch of empty (0-byte) or malformed packets; yield cooperatively and continue.
+    SkippedBatch,
+    /// Persistent unaddressed zero-byte reads (`SHUT_RD` / closed socket).
+    Eof,
+}
 
-    let ret = unsafe { nix::libc::recvmsg(fd, &mut msghdr, 0) };
-
-    if ret > 0 {
-        let source_sockaddr =
-            parse_sockaddr_storage(&unsafe { source_storage.assume_init() })?.to_ipv6_sockaddr();
-        #[cfg(target_os = "openbsd")]
-        let target_sockaddr = parse_openbsd_orig_dst_addr(&msghdr)?.to_ipv6_sockaddr();
-        #[cfg(not(target_os = "openbsd"))]
-        let target_sockaddr = parse_cmsg_orig_dst_addr(&msghdr)?.to_ipv6_sockaddr();
-
-        return Ok((ret as usize, source_sockaddr, target_sockaddr));
-    } else {
-        return Err(std::io::Error::last_os_error());
+fn parse_orig_dst_addr(msghdr: &nix::libc::msghdr) -> std::io::Result<std::net::SocketAddr> {
+    #[cfg(target_os = "openbsd")]
+    {
+        Ok(parse_openbsd_orig_dst_addr(msghdr)?.to_ipv6_sockaddr())
+    }
+    #[cfg(not(target_os = "openbsd"))]
+    {
+        parse_cmsg_orig_dst_addr(msghdr)
     }
 }
 
-async fn udp_socket_loop(listen_addr: &str) -> Result<()> {
+/// Non-blocking `recvmsg` wrapper for TPROXY/divert UDP listeners.
+///
+/// Empty (0-byte) UDP datagrams and packets with missing/truncated/invalid
+/// control metadata are skipped in-place (up to `MAX_SKIP_BATCH`) so a single
+/// 0-byte or malformed datagram never terminates `udp_socket_loop` or `rfor`.
+fn recvmsg_wrapper(fd: i32, buffer: &mut [u8]) -> std::io::Result<RecvMsgOutcome> {
+    const MAX_SKIP_BATCH: usize = 64;
+    let mut skipped = 0usize;
+    let mut unaddressed_zeros = 0usize;
+
+    loop {
+        let mut iovec_buffer = nix::libc::iovec {
+            iov_base: buffer.as_mut_ptr() as *mut nix::libc::c_void,
+            iov_len: buffer.len(),
+        };
+        let mut control = [0u8; 0x200];
+        let mut source_storage: nix::libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut msghdr: nix::libc::msghdr = unsafe { std::mem::zeroed() };
+        msghdr.msg_name = &mut source_storage as *mut _ as *mut nix::libc::c_void;
+        msghdr.msg_namelen =
+            std::mem::size_of::<nix::libc::sockaddr_storage>() as nix::libc::socklen_t;
+        msghdr.msg_iov = &mut iovec_buffer;
+        msghdr.msg_iovlen = 1;
+        msghdr.msg_control = control.as_mut_ptr() as *mut nix::libc::c_void;
+        msghdr.msg_controllen = control.len() as _;
+        msghdr.msg_flags = 0;
+
+        let ret = unsafe { nix::libc::recvmsg(fd, &mut msghdr, 0) };
+        if ret < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+
+        if ret == 0 {
+            if msghdr.msg_namelen == 0 || source_storage.ss_family == 0 {
+                unaddressed_zeros += 1;
+                if unaddressed_zeros >= 2 {
+                    return Ok(RecvMsgOutcome::Eof);
+                }
+            } else {
+                unaddressed_zeros = 0;
+                debug!("tproxy udp: ignoring 0-byte datagram");
+            }
+        } else if (msghdr.msg_flags & nix::libc::MSG_CTRUNC) != 0 {
+            unaddressed_zeros = 0;
+            debug!("tproxy udp: dropping datagram with truncated control message (MSG_CTRUNC)");
+        } else {
+            unaddressed_zeros = 0;
+            match parse_sockaddr_storage(&source_storage, msghdr.msg_namelen)
+                .and_then(|src| Ok((src.to_ipv6_sockaddr(), parse_orig_dst_addr(&msghdr)?)))
+            {
+                Ok((source, target)) => {
+                    return Ok(RecvMsgOutcome::Packet {
+                        size: ret as usize,
+                        source,
+                        target,
+                    });
+                }
+                Err(err) => {
+                    debug!("tproxy udp: dropping datagram with invalid metadata: {}", err);
+                }
+            }
+        }
+
+        skipped += 1;
+        if skipped >= MAX_SKIP_BATCH {
+            return Ok(RecvMsgOutcome::SkippedBatch);
+        }
+    }
+}
+
+fn is_fatal_udp_listener_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(nix::libc::EBADF | nix::libc::ENOTSOCK)
+    )
+}
+
+async fn udp_socket_loop(
+    udp_socket: UdpSocket,
+    listen_addr: std::net::SocketAddr,
+    max_sessions: usize,
+) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     use tokio::io::Interest;
 
-    let settings = get_settings().read().await;
-    if !settings.udp_enable {
-        return Ok(());
-    }
-    let max_sessions = settings.udp_max_sessions;
-    drop(settings);
-
-    let udp_socket = bind_udp_listener(listen_addr).await?;
-    setup_udpsock_opts(&udp_socket)?;
-
     let r = Arc::new(udp_socket);
+    let mut buffer = vec![0u8; 0x10000];
+    let mut last_err_log: Option<Instant> = None;
 
     loop {
-        let r = r.clone();
-
-        let mut buffer = [0 as u8; 0x10000];
-        match r
-            .clone()
-            .async_io(Interest::READABLE, || {
-                recvmsg_wrapper(r.as_raw_fd(), &mut buffer)
-            })
-            .await
-        {
-            Ok((size, source_sockaddr, target_sockaddr)) => {
+        let ready = r.ready(Interest::READABLE).await?;
+        match r.try_io(Interest::READABLE, || {
+            recvmsg_wrapper(r.as_raw_fd(), &mut buffer)
+        }) {
+            Ok(RecvMsgOutcome::Packet {
+                size,
+                source: source_sockaddr,
+                target: target_sockaddr,
+            }) => {
+                if is_self_listener_target(target_sockaddr, listen_addr) {
+                    debug!(
+                        "tproxy udp: dropping datagram addressed to listener itself ({} -> {})",
+                        source_sockaddr, target_sockaddr
+                    );
+                    continue;
+                }
                 let prefilled_data = bytes::Bytes::copy_from_slice(&buffer[..size]);
                 let Some(session) = common::dispatch_udp_session(
                     source_sockaddr,
@@ -638,10 +635,38 @@ async fn udp_socket_loop(listen_addr: &str) -> Result<()> {
                     }
                 });
             }
-            Err(e) => {
+            Ok(RecvMsgOutcome::SkippedBatch) => {
+                tokio::task::yield_now().await;
+            }
+            Ok(RecvMsgOutcome::Eof) => {
+                warn!("tproxy udp listener reached EOF, stopping listener loop");
+                return Ok(());
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if ready.is_read_closed() {
+                    warn!("tproxy udp listener read closed, stopping listener loop");
+                    return Ok(());
+                }
+            }
+            Err(e) if is_fatal_udp_listener_error(&e) => {
                 return Err(e.into());
             }
-        };
+            Err(e) => {
+                let now = Instant::now();
+                if last_err_log.map_or(true, |prev| now.duration_since(prev).as_secs() >= 5) {
+                    warn!("tproxy udp recvmsg transient error (continuing): {}", e);
+                    last_err_log = Some(now);
+                }
+                if matches!(
+                    e.raw_os_error(),
+                    Some(nix::libc::ENOBUFS | nix::libc::ENOMEM)
+                ) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                } else {
+                    tokio::task::yield_now().await;
+                }
+            }
+        }
     }
 }
 
@@ -844,9 +869,16 @@ async fn relay_udp_packet(
     // Prepare the intermediate socket which is connected to the source, which should bind to the target address,
     // and pretend to be the target.
     let source_socket = udp_socket_bind_to_any_with_flag(target_sockaddr, disable_ipv6).await?;
+    let native_source = udp_native_sockaddr(source_sockaddr, disable_ipv6);
     source_socket
-        .connect(udp_native_sockaddr(source_sockaddr, disable_ipv6))
-        .await?;
+        .connect(native_source)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to connect transparent reply socket {} -> {}",
+                target_sockaddr, native_source
+            )
+        })?;
 
     // Send all buffered packets (including the initial packet)
     for packet in &buffered_packets {
@@ -1098,9 +1130,27 @@ pub fn tproxy_bind_src(sock: SockRef, src_sock: std::net::SocketAddr) -> tokio::
         return Ok(());
     }
 
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
-    let src_sock = native_sockaddr(src_sock);
+    let is_v4_sock = sock
+        .local_addr()?
+        .as_socket()
+        .is_some_and(|addr| addr.is_ipv4());
+    let src_sock = if is_v4_sock {
+        unmap_ipv4_mapped(src_sock)
+    } else {
+        src_sock.to_ipv6_sockaddr()
+    };
     setup_iptransparent_opts(&sock)?;
+    #[cfg(target_os = "linux")]
+    if src_sock.port() == 0 && matches!(sock.r#type(), Ok(socket2::Type::STREAM)) {
+        use std::os::unix::io::AsRawFd;
+        // Defer ephemeral port selection until connect(2) knows the full 4-tuple.
+        let _ = setup_sockopt_int(
+            sock.as_raw_fd(),
+            nix::libc::SOL_IP,
+            nix::libc::IP_BIND_ADDRESS_NO_PORT,
+            1,
+        );
+    }
     match sock.bind(&SockAddr::from(src_sock)) {
         Ok(_) => {}
         Err(err) => match err.kind() {
@@ -1119,23 +1169,6 @@ mod tests {
     use super::is_local_ip;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-    #[cfg(any(target_os = "freebsd", target_os = "openbsd"))]
-    #[test]
-    fn native_sockaddr_unmaps_ipv4_mapped_sources() {
-        use std::net::{SocketAddrV4, SocketAddrV6};
-
-        let v4 = Ipv4Addr::new(192, 0, 2, 7);
-        let mapped = std::net::SocketAddr::V6(SocketAddrV6::new(v4.to_ipv6_mapped(), 1234, 0, 0));
-        assert_eq!(
-            super::native_sockaddr(mapped),
-            std::net::SocketAddr::V4(SocketAddrV4::new(v4, 1234))
-        );
-
-        let native =
-            std::net::SocketAddr::V6(SocketAddrV6::new("2001:db8::7".parse().unwrap(), 443, 0, 0));
-        assert_eq!(super::native_sockaddr(native), native);
-    }
-
     #[test]
     fn interface_addresses_include_loopback() {
         let mapped_loopback = Ipv4Addr::LOCALHOST.to_ipv6_mapped();
@@ -1143,6 +1176,242 @@ mod tests {
         assert!(is_local_ip(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap());
         assert!(is_local_ip(IpAddr::V6(Ipv6Addr::LOCALHOST)).unwrap());
         assert!(is_local_ip(IpAddr::V6(mapped_loopback)).unwrap());
+    }
+
+    #[test]
+    fn listener_addrs_rejects_port_zero() {
+        assert!(super::listener_addrs("127.0.0.1:0", false).is_err());
+        assert!(super::listener_addrs("[::]:0", false).is_err());
+        assert!(super::listener_addrs("127.0.0.1:15080", true).is_ok());
+    }
+
+    #[test]
+    fn parse_sockaddr_storage_validates_namelen_and_family() {
+        let zeroed: nix::libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        assert!(super::parse_sockaddr_storage(&zeroed, 0).is_err());
+        assert!(super::parse_sockaddr_storage(
+            &zeroed,
+            (std::mem::size_of::<nix::libc::sockaddr_storage>() + 1) as nix::libc::socklen_t
+        )
+        .is_err());
+        assert!(super::parse_sockaddr_storage(
+            &zeroed,
+            std::mem::size_of::<nix::libc::sockaddr_in>() as nix::libc::socklen_t
+        )
+        .is_err());
+
+        let target: std::net::SocketAddr = "198.51.100.10:5353".parse().unwrap();
+        let sa = socket2::SockAddr::from(target);
+        let sa_len = sa.len();
+        let parsed = super::parse_sockaddr_storage(&sa.as_storage(), sa_len).unwrap();
+        assert_eq!(parsed, target);
+    }
+
+    #[cfg(not(target_os = "openbsd"))]
+    #[test]
+    fn parse_cmsg_orig_dst_advances_past_other_cmsg_and_rejects_invalid() {
+        use crate::utils::ToV6SockAddr;
+
+        #[repr(C, align(8))]
+        struct AlignedControl([u8; 256]);
+
+        let mut buf = AlignedControl([0u8; 256]);
+        let cmsg1_space = unsafe { nix::libc::CMSG_SPACE(4) as usize };
+        let sin_size = std::mem::size_of::<nix::libc::sockaddr_in>() as u32;
+        let cmsg2_space = unsafe { nix::libc::CMSG_SPACE(sin_size) as usize };
+        let total_space = cmsg1_space + cmsg2_space;
+
+        let mut msghdr: nix::libc::msghdr = unsafe { std::mem::zeroed() };
+        msghdr.msg_control = buf.0.as_mut_ptr() as *mut nix::libc::c_void;
+        msghdr.msg_controllen = total_space as _;
+
+        // First cmsg: unrelated SOL_SOCKET control message (previously triggered infinite loop).
+        let first = unsafe { nix::libc::CMSG_FIRSTHDR(&msghdr) };
+        assert!(!first.is_null());
+        unsafe {
+            (*first).cmsg_level = nix::libc::SOL_SOCKET;
+            (*first).cmsg_type = 0x7fff;
+            (*first).cmsg_len = nix::libc::CMSG_LEN(4) as _;
+        }
+
+        // Second cmsg: IP_ORIGDSTADDR for 198.51.100.10:53.
+        let second = unsafe { nix::libc::CMSG_NXTHDR(&msghdr, first) };
+        assert!(!second.is_null());
+        let mut sin: nix::libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sin.sin_family = nix::libc::AF_INET as _;
+        sin.sin_port = 53u16.to_be();
+        sin.sin_addr.s_addr = u32::from(Ipv4Addr::new(198, 51, 100, 10)).to_be();
+        unsafe {
+            (*second).cmsg_level = nix::libc::IPPROTO_IP;
+            (*second).cmsg_type = nix::libc::IP_ORIGDSTADDR;
+            (*second).cmsg_len = nix::libc::CMSG_LEN(sin_size) as _;
+            std::ptr::write_unaligned(
+                nix::libc::CMSG_DATA(second) as *mut nix::libc::sockaddr_in,
+                sin,
+            );
+        }
+
+        let parsed = super::parse_cmsg_orig_dst_addr(&msghdr).unwrap();
+        let expected: std::net::SocketAddr = "198.51.100.10:53".parse().unwrap();
+        assert_eq!(parsed, expected.to_ipv6_sockaddr());
+
+        // Port 0 must be rejected rather than allowed to bind an ephemeral port.
+        sin.sin_port = 0;
+        unsafe {
+            std::ptr::write_unaligned(
+                nix::libc::CMSG_DATA(second) as *mut nix::libc::sockaddr_in,
+                sin,
+            );
+        }
+        assert!(super::parse_cmsg_orig_dst_addr(&msghdr).is_err());
+
+        // Zero cmsg_len must terminate cleanly rather than spinning in CMSG_NXTHDR.
+        unsafe {
+            (*first).cmsg_len = 0;
+        }
+        assert!(super::parse_cmsg_orig_dst_addr(&msghdr).is_err());
+    }
+
+    #[cfg(target_os = "openbsd")]
+    #[test]
+    fn parse_openbsd_orig_dst_handles_v4_and_rejects_port_zero_or_zero_len() {
+        #[repr(C, align(8))]
+        struct AlignedControl([u8; 256]);
+
+        let mut buf = AlignedControl([0u8; 256]);
+        let addr_size = std::mem::size_of::<nix::libc::in_addr>() as u32;
+        let cmsg1_space = unsafe { nix::libc::CMSG_SPACE(addr_size) as usize };
+        let cmsg2_space = unsafe { nix::libc::CMSG_SPACE(2) as usize };
+
+        let mut msghdr: nix::libc::msghdr = unsafe { std::mem::zeroed() };
+        msghdr.msg_control = buf.0.as_mut_ptr() as *mut nix::libc::c_void;
+        msghdr.msg_controllen = (cmsg1_space + cmsg2_space) as _;
+
+        let first = unsafe { nix::libc::CMSG_FIRSTHDR(&msghdr) };
+        let second = unsafe { nix::libc::CMSG_NXTHDR(&msghdr, first) };
+        assert!(!first.is_null() && !second.is_null());
+
+        let in_addr = nix::libc::in_addr {
+            s_addr: u32::from(Ipv4Addr::new(198, 51, 100, 10)).to_be(),
+        };
+        unsafe {
+            (*first).cmsg_level = nix::libc::IPPROTO_IP;
+            (*first).cmsg_type = nix::libc::IP_RECVDSTADDR;
+            (*first).cmsg_len = nix::libc::CMSG_LEN(addr_size) as _;
+            std::ptr::write_unaligned(
+                nix::libc::CMSG_DATA(first) as *mut nix::libc::in_addr,
+                in_addr,
+            );
+
+            (*second).cmsg_level = nix::libc::IPPROTO_IP;
+            (*second).cmsg_type = super::IP_RECVDSTPORT;
+            (*second).cmsg_len = nix::libc::CMSG_LEN(2) as _;
+            std::ptr::write_unaligned(nix::libc::CMSG_DATA(second) as *mut u16, 53u16.to_be());
+        }
+
+        let parsed = super::parse_openbsd_orig_dst_addr(&msghdr).unwrap();
+        assert_eq!(parsed, "198.51.100.10:53".parse().unwrap());
+
+        unsafe {
+            std::ptr::write_unaligned(nix::libc::CMSG_DATA(second) as *mut u16, 0u16);
+        }
+        assert!(super::parse_openbsd_orig_dst_addr(&msghdr).is_err());
+
+        unsafe {
+            (*first).cmsg_len = 0;
+        }
+        assert!(super::parse_openbsd_orig_dst_addr(&msghdr).is_err());
+    }
+
+    #[test]
+    fn recvmsg_wrapper_skips_zero_byte_and_missing_cmsg_datagrams() {
+        use std::os::unix::io::AsRawFd;
+
+        let recv_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock.set_nonblocking(true).unwrap();
+        let dst = recv_sock.local_addr().unwrap();
+        let send_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        // 1. Single 0-byte UDP packet + non-empty packet without ORIGDSTADDR cmsg:
+        //    both must be drained without returning a non-WouldBlock error.
+        send_sock.send_to(&[], dst).unwrap();
+        send_sock.send_to(b"missing-cmsg", dst).unwrap();
+
+        let mut buf = [0u8; 256];
+        let err = super::recvmsg_wrapper(recv_sock.as_raw_fd(), &mut buf)
+            .expect_err("expected WouldBlock after draining skipped datagrams");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        // 2. Flood > MAX_SKIP_BATCH (64) 0-byte datagrams returns SkippedBatch cooperatively.
+        for _ in 0..70 {
+            let _ = send_sock.send_to(&[], dst);
+        }
+        let outcome = super::recvmsg_wrapper(recv_sock.as_raw_fd(), &mut buf).unwrap();
+        assert_eq!(outcome, super::RecvMsgOutcome::SkippedBatch);
+    }
+
+    #[tokio::test]
+    async fn udp_socket_loop_survives_zero_byte_and_malformed_packets() {
+        use std::os::unix::io::AsRawFd;
+        use std::time::Duration;
+
+        let std_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        std_sock.set_nonblocking(true).unwrap();
+        let dst = std_sock.local_addr().unwrap();
+        let raw_fd = std_sock.as_raw_fd();
+        let listener = tokio::net::UdpSocket::from_std(std_sock).unwrap();
+
+        let handle = tokio::spawn(super::udp_socket_loop(listener, dst, 16));
+        let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // Send 0-byte UDP datagrams, >64-packet flood, and direct datagrams missing ORIGDSTADDR cmsg.
+        for _ in 0..70 {
+            sender.send_to(&[], dst).await.unwrap();
+        }
+        for _ in 0..10 {
+            sender.send_to(b"direct-without-cmsg", dst).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !handle.is_finished(),
+            "udp_socket_loop exited after 0-byte or missing-cmsg UDP packets"
+        );
+
+        // SHUT_RD must terminate udp_socket_loop cleanly without spinning.
+        if unsafe { nix::libc::shutdown(raw_fd, nix::libc::SHUT_RD) } == 0 {
+            let exit = tokio::time::timeout(Duration::from_millis(500), handle)
+                .await
+                .expect("udp_socket_loop did not stop after SHUT_RD")
+                .expect("udp_socket_loop panicked");
+            assert!(exit.is_ok(), "expected clean Ok(()) exit on SHUT_RD: {exit:?}");
+        } else {
+            handle.abort();
+        }
+    }
+
+    #[test]
+    fn self_listener_target_detected_across_loopback_and_mapped_addrs() {
+        let wild_v6: std::net::SocketAddr = "[::]:15080".parse().unwrap();
+        assert!(super::is_self_listener_target(
+            "127.0.0.1:15080".parse().unwrap(),
+            wild_v6
+        ));
+        assert!(super::is_self_listener_target(
+            "[::ffff:127.0.0.1]:15080".parse().unwrap(),
+            wild_v6
+        ));
+        assert!(super::is_self_listener_target(
+            "[::1]:15080".parse().unwrap(),
+            wild_v6
+        ));
+        assert!(!super::is_self_listener_target(
+            "198.51.100.53:53".parse().unwrap(),
+            wild_v6
+        ));
+        assert!(!super::is_self_listener_target(
+            "127.0.0.1:53".parse().unwrap(),
+            wild_v6
+        ));
     }
 }
 
@@ -1166,37 +1435,52 @@ async fn handle_tcp(
 
 #[cfg(target_os = "linux")]
 fn cleanup_iptables(proxy_chain: &str, mark_chain: &str) -> Result<(), Box<dyn std::error::Error>> {
-    let ipts = [
-        iptables::new(false).map_err(|e| format!("command iptables not found: {}", e))?,
-        iptables::new(true).map_err(|e| format!("command ip6tables not found: {}", e))?,
-    ];
-
-    for ipt in ipts {
-        // cleanup proxy chain
-        let rules = ipt.list("mangle", "PREROUTING")?;
-
-        for rule in rules {
-            if rule.contains(&format!("-j {}", proxy_chain)) {
-                ipt.delete_all(
-                    "mangle",
-                    "PREROUTING",
-                    &rule.trim_start_matches("-A PREROUTING"),
-                )?;
+    for bin in ["iptables", "ip6tables"] {
+        for (parent_chain, target_chain) in [("PREROUTING", proxy_chain), ("OUTPUT", mark_chain)] {
+            let out = match std::process::Command::new(bin)
+                .args(["--wait", "5", "-t", "mangle", "-S", parent_chain])
+                .output()
+            {
+                Ok(out) => out,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound && bin == "ip6tables" => {
+                    continue;
+                }
+                Err(err) => return Err(Box::new(err)),
+            };
+            if out.status.success() {
+                let text = String::from_utf8_lossy(&out.stdout);
+                let prefix = format!("-A {} ", parent_chain);
+                for line in text.lines() {
+                    if let Some(rest) = line.strip_prefix(&prefix) {
+                        let rule_args: Vec<&str> = rest.split_whitespace().collect();
+                        if rule_args
+                            .windows(2)
+                            .any(|w| w == ["-j", target_chain])
+                        {
+                            while std::process::Command::new(bin)
+                                .args(["--wait", "5", "-t", "mangle", "-D", parent_chain])
+                                .args(&rule_args)
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status()
+                                .map(|s| s.success())
+                                .unwrap_or(false)
+                            {}
+                        }
+                    }
+                }
             }
+            let _ = std::process::Command::new(bin)
+                .args(["--wait", "5", "-t", "mangle", "-F", target_chain])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            let _ = std::process::Command::new(bin)
+                .args(["--wait", "5", "-t", "mangle", "-X", target_chain])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
         }
-        ipt.flush_chain("mangle", proxy_chain).unwrap_or(());
-        ipt.delete_chain("mangle", proxy_chain).unwrap_or(());
-
-        // cleanup output mark chain
-        let rules = ipt.list("mangle", "OUTPUT")?;
-
-        for rule in rules {
-            if rule.contains(&format!("-j {}", mark_chain)) {
-                ipt.delete_all("mangle", "OUTPUT", &rule.trim_start_matches("-A OUTPUT"))?;
-            }
-        }
-        ipt.flush_chain("mangle", mark_chain).unwrap_or(());
-        ipt.delete_chain("mangle", mark_chain).unwrap_or(());
     }
 
     Ok(())
@@ -1539,17 +1823,18 @@ async fn set_ip_rule(route_table_index: u8, fwmark: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-async fn environment_setup() -> Result<()> {
-    use std::net::SocketAddr;
-
+async fn environment_setup(listen_addr: std::net::SocketAddr) -> Result<()> {
+    let port = listen_addr.port();
     let settings = get_settings().read().await;
     match &settings.intercept_mode {
-        crate::settings::InterceptMode::MANUAL => return Ok(()),
+        crate::settings::InterceptMode::MANUAL => Ok(()),
+        #[cfg(target_os = "linux")]
+        crate::settings::InterceptMode::REDIRECT { .. } => Ok(()),
+        #[cfg(target_os = "linux")]
         crate::settings::InterceptMode::TPROXY {
             local_traffic,
             ports,
-            proxy_mark: tproxy_mark,
+            proxy_mark,
             direct_mark,
             proxy_chain,
             rule_table_index,
@@ -1558,246 +1843,174 @@ async fn environment_setup() -> Result<()> {
             if crate::utils::geteuid() != 0 {
                 return Err(anyhow!("Must be root to set the iptables."));
             }
-
-            match cleanup_iptables(proxy_chain, mark_chain) {
-                Ok(()) => {}
-                Err(err) => {
-                    return Err(anyhow!("Failed on cleaning up iptables rules: {}", err));
-                }
-            };
-
-            match set_iptables(
-                proxy_chain,
-                mark_chain,
-                settings
-                    .tproxy_listen
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("tproxy-listen is not configured"))?
-                    .parse::<SocketAddr>()
-                    .map_err(|e| anyhow!("invalid tproxy-listen address: {}", e))?
-                    .port(),
-                *tproxy_mark,
-                *direct_mark,
+            let (
+                local_traffic,
                 ports,
+                proxy_mark,
+                direct_mark,
+                proxy_chain,
+                rule_table_index,
+                mark_chain,
+                bypass_cidrs,
+            ) = (
                 *local_traffic,
-                &settings.bypass_cidrs,
+                ports.clone(),
+                *proxy_mark,
+                *direct_mark,
+                proxy_chain.clone(),
+                *rule_table_index,
+                mark_chain.clone(),
+                settings.bypass_cidrs.clone(),
+            );
+            drop(settings);
+
+            cleanup_iptables(&proxy_chain, &mark_chain)
+                .map_err(|err| anyhow!("Failed on cleaning up iptables rules: {}", err))?;
+            set_iptables(
+                &proxy_chain,
+                &mark_chain,
+                port,
+                proxy_mark,
+                direct_mark,
+                &ports,
+                local_traffic,
+                &bypass_cidrs,
             )
             .await
-            {
-                Ok(_) => {}
-                Err(err) => {
-                    return Err(anyhow!("Failed on setting up iptables rules: {}", err));
-                }
-            };
+            .map_err(|err| anyhow!("Failed on setting up iptables rules: {}", err))?;
+            cleanup_ip_rule(rule_table_index, proxy_mark).await?;
+            set_ip_rule(rule_table_index, proxy_mark).await
+        }
+        #[cfg(target_os = "freebsd")]
+        crate::settings::InterceptMode::IPFW {
+            local_traffic,
+            ports,
+            rule_base,
+            proxy_chain,
+        } => {
+            let (local_traffic, ports, rule_base, proxy_chain, bypass_cidrs, udp_enable, enable_ipv6) =
+                (
+                    *local_traffic,
+                    ports.clone(),
+                    *rule_base,
+                    proxy_chain.clone(),
+                    settings.bypass_cidrs.clone(),
+                    settings.udp_enable,
+                    !settings.disable_ipv6 && listen_addr.is_ipv6(),
+                );
+            drop(settings);
 
-            cleanup_ip_rule(*rule_table_index, *tproxy_mark).await?;
-            set_ip_rule(*rule_table_index, *tproxy_mark).await?;
-            return Ok(());
+            ipfw_freebsd::setup(
+                port,
+                &ports,
+                local_traffic,
+                rule_base,
+                &proxy_chain,
+                enable_ipv6,
+                udp_enable,
+                &bypass_cidrs,
+            )
+            .await
         }
-        crate::settings::InterceptMode::REDIRECT { .. } => return Ok(()),
-        crate::settings::InterceptMode::IPFW { .. } => {
-            return Err(anyhow!("ipfw mode is only supported on FreeBSD"))
+        #[cfg(target_os = "openbsd")]
+        crate::settings::InterceptMode::PF {
+            local_traffic,
+            ports,
+            proxy_chain,
+        } => {
+            if *local_traffic {
+                return Err(anyhow!(
+                    "OpenBSD PF local-traffic is not supported; only forwarded traffic is intercepted"
+                ));
+            }
+            let (ports, proxy_chain, bypass_cidrs, udp_enable, disable_ipv6) = (
+                ports.clone(),
+                proxy_chain.clone(),
+                settings.bypass_cidrs.clone(),
+                settings.udp_enable,
+                settings.disable_ipv6,
+            );
+            let bind_ranges: Vec<ipnet::Ipv6Net> = settings
+                .routetable
+                .outbounds
+                .iter()
+                .filter_map(|outbound| outbound.bind_range.as_ref())
+                .flat_map(|range| range.iter())
+                .collect();
+            drop(settings);
+
+            pf_openbsd::setup(
+                port,
+                &ports,
+                &proxy_chain,
+                disable_ipv6,
+                udp_enable,
+                &bind_ranges,
+                &bypass_cidrs,
+            )
+            .await
         }
-        crate::settings::InterceptMode::PF { .. } => {
-            return Err(anyhow!("pf mode is only supported on OpenBSD"))
-        }
-        crate::settings::InterceptMode::UTUN { .. } => {
-            return Err(anyhow!("utun mode is only supported on macOS"))
-        }
+        _ => Err(anyhow!(
+            "selected traffic-intercept mode is not supported on this platform"
+        )),
     }
 }
 
-#[cfg(target_os = "linux")]
 pub async fn clean_environment() -> Result<()> {
+    static CLEAN_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = CLEAN_ENV_LOCK.lock().await;
+
     let settings = get_settings().read().await;
+    #[cfg(target_os = "linux")]
+    if let crate::settings::InterceptMode::REDIRECT { proxy_chain, .. } = &settings.intercept_mode {
+        let proxy_chain = proxy_chain.clone();
+        drop(settings);
+        return crate::redirect::cleanup_nat_iptables(&proxy_chain)
+            .map_err(|e| anyhow!("failed to clean redirect iptables rules: {}", e));
+    }
+
+    let Some(raw_listen) = settings.tproxy_listen.as_deref() else {
+        return Ok(());
+    };
+    let port = parse_tproxy_listen(raw_listen)?.port();
+
     match &settings.intercept_mode {
-        crate::settings::InterceptMode::MANUAL => return Ok(()),
+        crate::settings::InterceptMode::MANUAL => Ok(()),
+        #[cfg(target_os = "linux")]
+        crate::settings::InterceptMode::REDIRECT { .. } => Ok(()),
+        #[cfg(target_os = "linux")]
         crate::settings::InterceptMode::TPROXY {
-            local_traffic: _,
-            ports: _,
-            proxy_mark: tproxy_mark,
-            direct_mark: _,
-            proxy_chain: table_name,
+            proxy_mark,
+            proxy_chain,
             rule_table_index,
             mark_chain,
+            ..
         } => {
-            let proxy_chain = table_name.to_owned();
-            let mark_chain = mark_chain.to_owned();
-            let tproxy_mark = *tproxy_mark;
-            let rule_table_index = *rule_table_index;
+            let _ = port;
+            let (proxy_chain, mark_chain, proxy_mark, rule_table_index) = (
+                proxy_chain.clone(),
+                mark_chain.clone(),
+                *proxy_mark,
+                *rule_table_index,
+            );
+            drop(settings);
 
             cleanup_iptables(&proxy_chain, &mark_chain)
                 .map_err(|e| anyhow!("failed to clean iptables rules: {}", e))?;
-            cleanup_ip_rule(rule_table_index, tproxy_mark).await?;
-
-            Ok(())
+            cleanup_ip_rule(rule_table_index, proxy_mark).await
         }
-        crate::settings::InterceptMode::REDIRECT { .. } => return Ok(()),
-        crate::settings::InterceptMode::IPFW { .. } => {
-            return Err(anyhow!("ipfw mode is only supported on FreeBSD"))
+        #[cfg(target_os = "freebsd")]
+        crate::settings::InterceptMode::IPFW { proxy_chain, .. } => {
+            let proxy_chain = proxy_chain.clone();
+            drop(settings);
+            ipfw_freebsd::cleanup(&proxy_chain, port).await
         }
-        crate::settings::InterceptMode::PF { .. } => {
-            return Err(anyhow!("pf mode is only supported on OpenBSD"))
+        #[cfg(target_os = "openbsd")]
+        crate::settings::InterceptMode::PF { proxy_chain, .. } => {
+            let proxy_chain = proxy_chain.clone();
+            drop(settings);
+            pf_openbsd::cleanup(&proxy_chain, port).await
         }
-        crate::settings::InterceptMode::UTUN { .. } => {
-            return Err(anyhow!("utun mode is only supported on macOS"))
-        }
+        _ => Ok(()),
     }
-}
-
-#[cfg(target_os = "freebsd")]
-async fn environment_setup() -> Result<()> {
-    let settings = get_settings().read().await;
-    let (local_traffic, ports, rule_base, proxy_chain, bypass_cidrs, udp_enable, disable_ipv6, port) =
-        match &settings.intercept_mode {
-            crate::settings::InterceptMode::MANUAL => return Ok(()),
-            crate::settings::InterceptMode::IPFW {
-                local_traffic,
-                ports,
-                rule_base,
-                proxy_chain,
-            } => (
-                *local_traffic,
-                ports.clone(),
-                *rule_base,
-                proxy_chain.clone(),
-                settings.bypass_cidrs.clone(),
-                settings.udp_enable,
-                settings.disable_ipv6,
-                settings
-                    .tproxy_listen
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("tproxy-listen is not configured"))?
-                    .parse::<std::net::SocketAddr>()
-                    .map_err(|e| anyhow!("invalid tproxy-listen address: {}", e))?
-                    .port(),
-            ),
-            _ => {
-                return Err(anyhow!(
-                    "FreeBSD transparent interception requires auto/tproxy/ipfw mode"
-                ))
-            }
-        };
-    let enable_ipv6 = !disable_ipv6
-        && settings
-            .tproxy_listen
-            .as_ref()
-            .and_then(|addr| addr.parse::<std::net::SocketAddr>().ok())
-            .is_some_and(|addr| addr.is_ipv6());
-    drop(settings);
-
-    ipfw_freebsd::setup(
-        port,
-        &ports,
-        local_traffic,
-        rule_base,
-        &proxy_chain,
-        enable_ipv6,
-        udp_enable,
-        &bypass_cidrs,
-    )
-    .await
-}
-
-#[cfg(target_os = "freebsd")]
-pub async fn clean_environment() -> Result<()> {
-    let settings = get_settings().read().await;
-    let (proxy_chain, port) = match &settings.intercept_mode {
-        crate::settings::InterceptMode::MANUAL => return Ok(()),
-        crate::settings::InterceptMode::IPFW { proxy_chain, .. } => (
-            proxy_chain.clone(),
-            settings
-                .tproxy_listen
-                .as_ref()
-                .ok_or_else(|| anyhow!("tproxy-listen is not configured"))?
-                .parse::<std::net::SocketAddr>()
-                .map_err(|e| anyhow!("invalid tproxy-listen address: {}", e))?
-                .port(),
-        ),
-        _ => return Ok(()),
-    };
-    drop(settings);
-
-    ipfw_freebsd::cleanup(&proxy_chain, port).await
-}
-
-
-#[cfg(target_os = "openbsd")]
-async fn environment_setup() -> Result<()> {
-    let settings = get_settings().read().await;
-    let (local_traffic, ports, proxy_chain, bypass_cidrs, udp_enable, disable_ipv6, port) =
-        match &settings.intercept_mode {
-            crate::settings::InterceptMode::MANUAL => return Ok(()),
-            crate::settings::InterceptMode::PF {
-                local_traffic,
-                ports,
-                proxy_chain,
-            } => (
-                *local_traffic,
-                ports.clone(),
-                proxy_chain.clone(),
-                settings.bypass_cidrs.clone(),
-                settings.udp_enable,
-                settings.disable_ipv6,
-                settings
-                    .tproxy_listen
-                    .as_ref()
-                    .ok_or_else(|| anyhow!("tproxy-listen is not configured"))?
-                    .parse::<std::net::SocketAddr>()
-                    .map_err(|e| anyhow!("invalid tproxy-listen address: {}", e))?
-                    .port(),
-            ),
-            _ => {
-                return Err(anyhow!(
-                    "OpenBSD transparent interception requires auto/tproxy/pf mode"
-                ))
-            }
-        };
-    let bind_ranges: Vec<ipnet::Ipv6Net> = settings
-        .routetable
-        .outbounds
-        .iter()
-        .filter_map(|outbound| outbound.bind_range.as_ref())
-        .flat_map(|range| range.iter())
-        .collect();
-    drop(settings);
-
-    if local_traffic {
-        return Err(anyhow!(
-            "OpenBSD PF local-traffic is not supported; only forwarded traffic is intercepted"
-        ));
-    }
-
-    pf_openbsd::setup(
-        port,
-        &ports,
-        &proxy_chain,
-        disable_ipv6,
-        udp_enable,
-        &bind_ranges,
-        &bypass_cidrs,
-    )
-    .await
-}
-
-#[cfg(target_os = "openbsd")]
-pub async fn clean_environment() -> Result<()> {
-    let settings = get_settings().read().await;
-    let (proxy_chain, port) = match &settings.intercept_mode {
-        crate::settings::InterceptMode::MANUAL => return Ok(()),
-        crate::settings::InterceptMode::PF { proxy_chain, .. } => (
-            proxy_chain.clone(),
-            settings
-                .tproxy_listen
-                .as_ref()
-                .ok_or_else(|| anyhow!("tproxy-listen is not configured"))?
-                .parse::<std::net::SocketAddr>()
-                .map_err(|e| anyhow!("invalid tproxy-listen address: {}", e))?
-                .port(),
-        ),
-        _ => return Ok(()),
-    };
-    drop(settings);
-
-    pf_openbsd::cleanup(&proxy_chain, port).await
 }

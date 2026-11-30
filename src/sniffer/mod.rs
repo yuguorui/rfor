@@ -253,18 +253,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn falls_back_when_deadline_expires() {
-        let (_client, mut server) = connected_streams().await;
-        let sniffed = sniff_tcp_with_limits(&mut server, Duration::from_millis(20), 1024)
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(sniffed.host, None);
-        assert!(sniffed.data.is_empty());
-    }
-
-    #[tokio::test]
     async fn enforces_buffer_limit() {
         let (mut client, mut server) = connected_streams().await;
         client

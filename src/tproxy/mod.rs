@@ -4,7 +4,7 @@
     target_os = "openbsd",
     target_os = "macos"
 ))]
-mod common;
+pub(crate) mod common;
 
 #[cfg(target_os = "freebsd")]
 mod ipfw_freebsd;

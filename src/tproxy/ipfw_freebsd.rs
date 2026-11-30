@@ -263,18 +263,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn converts_linux_port_ranges_for_ipfw() {
-        assert_eq!("80,443,8080:8082".replace(':', "-"), "80,443,8080-8082");
-    }
-
-    #[test]
-    fn table_names_are_bounded_and_identifier_safe() {
+    fn table_names_and_markers_are_bounded_and_identifier_safe() {
         assert_eq!(table_name("rfor-proxy", 15080), "rfor_15080_rforproxy");
         assert!(table_name(&"x".repeat(200), 65535).len() <= 32);
-    }
-
-    #[test]
-    fn marker_is_identifier_safe() {
         assert_eq!(marker("rfor-proxy"), "rfor:rforproxy");
     }
 }

@@ -38,15 +38,17 @@ clean:
 	@rm -f geosite.dat
 
 integration-test:
-	./tests/integration/run.sh
+	cargo test --test integration linux_qemu_integration -- --ignored --nocapture
 
-docker-tests:
-	./tests/run-docker-tests.sh
+qemu-tests:
+	cargo test --test integration qemu_all_suites -- --ignored --nocapture
+
+docker-tests: qemu-tests
 
 macos-test:
-	./tests/macos/tart/run.sh
+	cargo test --test integration macos_tart_integration -- --ignored --nocapture
 
 soak-test:
-	./tests/integration/run-soak.sh
+	cargo test --test integration linux_qemu_soak -- --ignored --nocapture
 
-.PHONY: rfor clean release integration-test docker-tests macos-test soak-test
+.PHONY: rfor clean release integration-test qemu-tests docker-tests macos-test soak-test
