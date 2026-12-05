@@ -1,6 +1,6 @@
 # Configuration Reference
 
-`rfor` reads a YAML configuration file (`config.yaml` by default). For platform-specific firewall, `utun`, and `bypass-cidrs` details, see the [Platform Guides](platforms.md).
+`rfor` reads a YAML configuration file (`config.yaml` by default). For platform-specific firewall, macOS `NETransparentProxyProvider`, and `bypass-cidrs` details, see the [Platform Guides](platforms.md).
 
 ## CLI Options
 
@@ -16,7 +16,7 @@ OPTIONS:
     -V, --version                Print version information
 ```
 
-At least one listener (`tproxy-listen`, `socks5-listen`, or `redirect-listen`) must be configured, except on macOS when `traffic-intercept` enables the `utun` backend.
+At least one listener (`tproxy-listen`, `socks5-listen`, or `redirect-listen`) must be configured, except on macOS when `traffic-intercept` enables `NETransparentProxyProvider` inside `rfor.app`.
 
 ## Full YAML Reference
 
@@ -44,16 +44,17 @@ udp-max-sessions: 1024
 # Optional CPU flamegraph output on exit (Linux & macOS x86_64/aarch64 only)
 # pprof: flamegraph.svg
 
-# Optional default egress interface for macOS `mode: manual` instances
-# egress-interface: en0
-
 traffic-intercept:
-  mode: auto                     # auto | tproxy | redirect | ipfw | pf | utun | manual
+  mode: auto                     # auto | tproxy | redirect | ipfw | pf | ne | manual
   local-traffic: false
   ports: [80, 443, 8080]
   # bypass-cidrs:
   #   - "30.0.0.0/8"
   #   - "2001:db8:cafe::/48"
+  # macOS NETransparentProxyProvider only:
+  # app-filter-mode: blocklist   # blocklist (default) | allowlist
+  # app-allowlist: []
+  # app-blocklist: []
 
 outbounds:
   - name: PROXY
@@ -75,7 +76,7 @@ rules:
 
 | Key | Description |
 | --- | --- |
-| `tproxy-listen` | Transparent proxy bind address (Linux TPROXY, FreeBSD ipfw, OpenBSD PF divert). Optional on macOS `utun` mode. |
+| `tproxy-listen` | Transparent proxy bind address (Linux TPROXY, FreeBSD ipfw, OpenBSD PF divert). Optional on macOS `NETransparentProxyProvider` (`rfor.app`). |
 | `socks5-listen` | SOCKS5 server bind address (supports TCP CONNECT and UDP ASSOCIATE). |
 | `redirect-listen` | Linux `REDIRECT` (`SO_ORIGINAL_DST`) listener address. |
 | `disable-ipv6` | Disable IPv6 interception/socket handling where applicable (default: `false`). |
@@ -86,12 +87,12 @@ rules:
 
 | Key | Default | Description |
 | --- | --- | --- |
-| `mode` | `manual` | `auto` / `tproxy` (selects native OS backend), `redirect` (Linux), `ipfw` (FreeBSD), `pf` (OpenBSD), `utun` / `tun` (macOS), or `manual`. |
-| `local-traffic` | `false` | Also intercept connections originating from the host itself (unsupported on OpenBSD). |
+| `mode` | `manual` | `auto` / `tproxy` (selects native OS backend), `redirect` (Linux), `ipfw` (FreeBSD), `pf` (OpenBSD), `ne` (macOS `rfor.app`), or `manual`. |
+| `local-traffic` | `false` | Also intercept connections originating from the host itself (unsupported on OpenBSD; always local on macOS `NETransparentProxyProvider`). |
 | `ports` | `[]` | Ports or `"start-end"` ranges to intercept (for example `[53, 80, 443, "8000-8080"]`). |
 | `bypass-cidrs` | `[]` | Extra IPv4/IPv6 CIDRs or bare IPs excluded from interception across all auto backends, additive to built-in private/reserved ranges. `/0` is always rejected. |
 
-Platform-specific `traffic-intercept` options (`proxy-mark`, `direct-mark`, `tproxy-proxy-chain`, `tproxy-mark-chain`, `rule-table`, `ipfw-rule-base`, `utun-name`, `egress-interface`, `utun-tcp-buffer-size`) are documented in the [Platform Guides](platforms.md).
+Platform-specific `traffic-intercept` options (`proxy-mark`, `direct-mark`, `tproxy-proxy-chain`, `tproxy-mark-chain`, `rule-table`, `ipfw-rule-base`, `app-filter-mode`, `app-allowlist`, `app-blocklist`) are documented in the [Platform Guides](platforms.md).
 
 ## Outbounds
 
@@ -101,7 +102,7 @@ Two built-in outbounds, **`DIRECT`** and **`DROP`** (`drop://0.0.0.0`), are alwa
 | --- | --- |
 | `name` | Unique outbound name referenced by `rules`. |
 | `url` | Omit for direct egress; `socks5://[user:pass@]host:port` (or `socks://`) for SOCKS5 upstream; `drop://0.0.0.0` to reject connections. |
-| `bind_range` | Optional list of CIDRs (for example `2000::/3`, `::ffff:192.0.2.0/24`). When a client's source IP matches, `rfor` binds the upstream socket to preserve the source IP (Linux TPROXY, FreeBSD, OpenBSD only; unsupported on Linux `redirect` and macOS `utun`). |
+| `bind_range` | Optional list of CIDRs (for example `2000::/3`, `::ffff:192.0.2.0/24`). When a client's source IP matches, `rfor` binds the upstream socket to preserve the source IP (Linux TPROXY, FreeBSD, OpenBSD only; unsupported on Linux `redirect` and macOS `NETransparentProxyProvider`). |
 
 ## Routing Rules
 

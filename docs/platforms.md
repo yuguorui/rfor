@@ -45,60 +45,26 @@ Automated Linux integration suite: [tests/integration/README.md](../tests/integr
 
 ## macOS
 
-On macOS, `traffic-intercept.mode: auto` (aliases `tproxy`, `utun`, `tun`) creates a native `utun` interface backed by userspace `smoltcp`. `redirect`, `ipfw`, and `pf` modes are rejected at startup; use `auto`/`utun` or `manual`. Requires `root`. Source IP preservation (`bind_range`) is not supported on macOS `utun`.
+On macOS, transparent interception uses Apple's native `NETransparentProxyProvider` System Extension bundled inside **`rfor.app`** (`traffic-intercept.mode: auto` / `ne` / `tproxy`). The standalone `rfor` CLI binary does **not** run a kernel transparent proxy worker on macOS and exits immediately with an error if invoked with `mode: auto`/`tproxy`/`ne` (use `traffic-intercept.mode: manual` with `socks5-listen` if you want to run the standalone CLI as a local SOCKS5 server).
 
 ```yaml
 traffic-intercept:
-  mode: auto
-  local-traffic: true
-  ports: [80, 443, 53]
-  # utun-name: utun9          # optional; auto-assigned when omitted
-  # egress-interface: en0     # optional; auto-detected from default route
-  # utun-tcp-buffer-size: 262144  # optional smoltcp per-socket rx/tx buffer in bytes (default 256 KiB; range 16 KiB..4 MiB)
-  # bypass-cidrs:             # optional extra IPv4/IPv6 CIDRs (e.g. corporate non-RFC1918 ranges)
+  mode: auto                 # resolves to NETransparentProxyProvider inside rfor.app
+  ports: [80, 443]
+  # bypass-cidrs:            # optional extra IPv4/IPv6 CIDRs (private/reserved ranges bypassed by default)
   #   - "30.0.0.0/8"
   #   - "2001:db8:cafe::/48"
+  # app-filter-mode: blocklist  # blocklist (default) | allowlist
+  # app-allowlist: []        # optional per-app signing ID / .app bundle allowlist
+  # app-blocklist: []        # optional per-app signing ID / .app bundle blocklist
 ```
 
-- `tproxy-listen` is not required when using the `utun` backend.
-- **ICMP / `ping` handling**: All ICMP/ICMPv6 Echo Requests arriving on `utun` are passed through directly over non-blocking `SOCK_DGRAM` ICMP sockets bound to the physical egress interface without evaluating `rules` (matching Linux/BSD and macOS forwarded mode). Non-Echo ICMP packets, fragments, and multicast/broadcast traffic are dropped silently.
-- **Known `utun` protocol limitations**:
-  - **Empty (0-byte) UDP datagrams**: 0-byte UDP payloads are dropped in both directions (reply serialization omits empty payloads, and outbound UDP readers skip empty datagrams to avoid XNU `SS_DEFUNCT` / `SBS_CANTRCVMORE` `Ok(0)` busy-spins).
-  - **IPv4 fragments and IPv6 extension headers**: fragmented IPv4 packets and IPv6 packets carrying extension headers are dropped rather than reassembled, so UDP datagrams exceeding the 1500-byte `utun` MTU are blackholed in the request direction (QUIC Initial packets at `<= 1280` bytes are unaffected).
-  - **Upstream ICMP errors (`traceroute` / PMTUD)**: only Echo Requests/Replies are forwarded; upstream ICMP/ICMPv6 errors such as Time Exceeded (TTL expired) and Packet Too Big are not relayed back into `utun`, so `traceroute`/`traceroute6` through `utun` will not display intermediate hops.
-- **Non-intercepted ports & `bypass-cidrs`**: Traffic on ports outside `traffic-intercept.ports` (or UDP when `udp-enabled: false`), as well as TCP/UDP destinations matching built-in private/reserved ranges (including `utun`'s own `198.19.254.0/30` and `fc00::/7`) or custom `bypass-cidrs`, are forwarded directly over the egress interface without evaluating `rules`. `/0` entries in `bypass-cidrs` are rejected. Note that in `local-traffic: true` mode, all off-link TCP (including non-intercepted ports and `bypass-cidrs`) terminates through userspace `smoltcp` before bypass/routing decisions and shares the 2048 concurrent TCP socket cap (connections above the cap receive `RST`); this is the intentional trade-off for installing zero kernel bypass routes. `utun` uses `198.19.254.1`/`198.19.254.2` (within `198.18.0.0/15`), so take care if coexisting with Clash-style `198.18.0.0/15` fake-IP pools.
-- **`local-traffic: true` (host-local + forwarded)**:
-  - Creates and configures `utun` via native macOS ioctls, detects the default egress interface via `sysctl(NET_RT_DUMP2)`, and installs split-default routes (`0.0.0.0/1`, `128.0.0.0/1`, and `::/1`, `8000::/1` when IPv6 egress exists) plus per-family `RTF_IFSCOPE` egress default routes via the `PF_ROUTE` routing socket (required by XNU so `IP_BOUND_IF`/`IPV6_BOUND_IF` outbound sockets resolve while split-default routes point at `utun`). No kernel bypass routes or gateway host routes are added; on-link subnets, loopback, link-local, and multicast stay in the kernel automatically because their routes are more specific than `/1`, while off-link private/reserved ranges and custom `bypass-cidrs` are bypassed in userspace directly over the egress interface (skipping loopback upstreams).
-  - No `/etc/pf.conf` edits and no on-disk state files are required. Graceful shutdown removes the installed routes and destroys `utun`. A `SystemConfiguration` (`SCDynamicStore`) network monitor paired with `PF_ROUTE` (plus low-frequency periodic health checks) reconciles routes and egress interface bindings make-before-break across offline startups, disconnects, interface switches, and sleep/wake transitions. Active TCP/UDP sessions bound to an old egress interface are closed promptly on egress switch so applications reconnect cleanly.
-  - **Failure mode on crash (`fail-open`, idempotent restart)**: ungraceful termination (`kill -9` / crash) closes `utun` so XNU immediately destroys `utun` and removes all split-default routes (`0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`), leaving zero kernel bypass routes and failing open immediately. Restarting `rfor` idempotently reconciles any leftover `RTF_IFSCOPE` egress default via `sysctl(NET_RT_DUMP2)` + `PF_ROUTE` without requiring any state file.
-  - If you run a second local `rfor` instance on the same host (such as a `mode: manual` loopback SOCKS5 upstream), set top-level `egress-interface: <iface>` on it so its outbound sockets bind with `IP_BOUND_IF`/`IPV6_BOUND_IF` and avoid looping back into `utun`.
-- **`local-traffic: false` (forwarded traffic only)**:
-  - Brings up `utun` without modifying host routes, acquires a PF reference token (`pfctl -E` / `pfctl -X` on exit), and loads `route-to (<utunX> ...)` rules into anchor `rfor/<chain>` (excluding reserved/local subnets and `bypass-cidrs` in `<rfor_np4>`/`<rfor_np6>`). A `SystemConfiguration` (`SCDynamicStore`) + `PF_ROUTE` monitor atomically refreshes `<rfor_np4>`/`<rfor_np6>` (`pfctl -T replace`) whenever host interface addresses change (such as DHCP renewals or late-starting VPN interfaces). Host-local traffic is untouched.
-  - **Failure mode on crash (`fail-closed` for intercepted forwarded ports)**: if `rfor` exits ungracefully without running shutdown cleanup, the loaded `rfor/<chain>` anchor remains active pointing `route-to` at the destroyed `utun` interface (blackholing forwarded traffic on the intercepted ports) and the `pfctl -E` reference token leaks. Restarting `rfor` idempotently flushes and reloads the `rfor/<chain>` anchor; to recover manually without restarting `rfor`, flush the anchor and release any leaked token:
+- Launch **`rfor.app`** from `/Applications/rfor.app` (or control it headlessly via `/Applications/rfor.app/Contents/MacOS/rfor activate|start <config.yaml>|reload <config.yaml>|logs|stats|stop|status`).
+- `tproxy-listen` is not required for `NETransparentProxyProvider`.
+- Interface-bound sockets (`NEAppProxyFlow.isBound`, e.g. VPN clients using `IP_BOUND_IF`), loopback flows, other `.systemextension` processes, and core Apple network control daemons are passed straight through to macOS native routing automatically.
+- Source IP preservation (`bind_range`) and gateway forwarded traffic are not supported on macOS `NETransparentProxyProvider`.
 
-    ```bash
-    sudo pfctl -a 'rfor' -s Anchors         # list active rfor/* sub-anchors (logged at startup)
-    sudo pfctl -a 'rfor/<anchor>' -F all    # flush the specific rfor/<anchor> sub-anchor
-    sudo pfctl -s References                # inspect active PF enable tokens
-    sudo pfctl -X <token>                   # release leaked token if needed
-    ```
-  - Add the one-time anchor hook to `/etc/pf.conf` and enable IP forwarding before starting `rfor`:
-
-    ```pf
-    anchor "rfor/*"
-    ```
-
-    ```bash
-    sudo sysctl net.inet.ip.forwarding=1
-    ```
-
-- **File descriptor limit (`Too many open files`)**: macOS defaults to `ulimit -n` = `256` per process, which is easily exhausted under concurrent TCP + QUIC/UDP sessions. Raise it before launching `rfor`:
-
-  ```bash
-  ulimit -n 65536 && sudo rfor -c config.yaml
-  ```
-
-Automated macOS VM test suite via `tart`: [tests/macos/README.md](../tests/macos/README.md).
+macOS VM verification guide (`tart`): [tests/macos/README.md](../tests/macos/README.md).
 
 ---
 
@@ -174,10 +140,15 @@ cargo build --release
   pkg install rust protobuf
   cargo build --release
   ```
-- **macOS** (install `protobuf` or rely on the vendored `protoc`):
+- **macOS (`rfor.app` Universal bundle + `.dmg`)**:
   ```bash
-  brew install protobuf
-  cargo build --release
+  # Build unsigned host-arch rfor.app (requires Xcode Command Line Tools + Rust)
+  ./macos/RforProxy/build.sh
+
+  # Build Universal (arm64 + x86_64) Developer ID signed & notarized .dmg
+  # (requires Developer ID cert, App/Extension provisioning profiles, and notarytool profile)
+  ./macos/RforProxy/release.sh
   ```
+  If you only need the standalone `mode: manual` SOCKS5 CLI binary on macOS, `cargo build --release` works as usual (vendored `protoc` is used if `protobuf` is not installed).
 
 `pprof`/flamegraph profiling is supported on Linux and macOS (`x86_64` and `aarch64`), and is disabled on FreeBSD, OpenBSD, and other Linux architectures (`armv7`, `riscv64`).

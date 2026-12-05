@@ -24,13 +24,13 @@ Do one thing and do it well.
 | Platform | Auto Backend | Local Traffic | Forwarded Traffic | Source IP (`bind_range`) | Guide |
 | --- | --- | --- | --- | --- | --- |
 | **Linux** | TPROXY / REDIRECT | Yes | Yes | TPROXY only | [Linux](docs/platforms.md#linux) |
-| **macOS** | `utun` + netstack | Yes | Yes | No | [macOS](docs/platforms.md#macos) |
+| **macOS** | `NETransparentProxyProvider` (`rfor.app`) | Yes | No | No | [macOS](docs/platforms.md#macos) |
 | **FreeBSD** | `ipfw` | Yes | Yes | Yes | [FreeBSD](docs/platforms.md#freebsd) |
 | **OpenBSD** | PF `divert-to` | No | Yes | Yes | [OpenBSD](docs/platforms.md#openbsd) |
 
 ## Install
 
-Download prebuilt binaries (static Linux musl and signed/notarized macOS builds, bundled with GeoIP/GeoSite data and sample configs) from [GitHub Releases](https://github.com/yuguorui/rfor/releases).
+Download prebuilt releases (static Linux musl tarballs bundled with GeoIP/GeoSite data and sample configs, and the signed/notarized Universal macOS `rfor.app` `.dmg`) from [GitHub Releases](https://github.com/yuguorui/rfor/releases).
 
 Or build it from source (see [Building from Source](docs/platforms.md#building-from-source) for static musl, FreeBSD/OpenBSD, and macOS `protobuf` notes):
 
@@ -67,11 +67,13 @@ rules:
   - GEOSITE,geosite.dat:category-ads,DROP
 ```
 
-Run it (transparent interception requires `root`; on macOS, raise the default FD limit first with `ulimit -n 65536`):
+Run it (on Linux, FreeBSD, and OpenBSD, transparent interception requires `root`):
 
 ```bash
 sudo rfor -c config.yaml
 ```
+
+On macOS, transparent interception runs via the native `NETransparentProxyProvider` System Extension bundled in `rfor.app` (or `/Applications/rfor.app/Contents/MacOS/rfor start config.yaml`). The standalone `rfor` CLI binary on macOS only supports `traffic-intercept.mode: manual` with `socks5-listen` and exits with an error if started with transparent interception modes (`auto`/`tproxy`/`ne`).
 
 Send `SIGHUP` to reload config without restarting. Ready-to-use examples are included in [conf/config-cn.yaml](conf/config-cn.yaml) and [conf/config-redirect.yaml](conf/config-redirect.yaml).
 
