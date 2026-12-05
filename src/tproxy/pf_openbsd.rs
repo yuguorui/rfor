@@ -185,6 +185,13 @@ fn render_rules(
     // divert-reply would hijack return packets to local delivery and break
     // bypassed/private forwarding. There is no catch-all non-local source
     // rule: a packet with an unrelated spoofed source must not be admitted here.
+    //
+    // Note: OpenBSD PF rejects `divert-reply` on `match` rules ("divert is not
+    // supported on match rules"), and dropping `quick` would let a later
+    // `pass out` rule override `divert-reply`. Because these rules must stay
+    // `pass out quick`, any `match ... scrub (max-mss ...)` rules in
+    // `/etc/pf.conf` must be placed *before* `anchor "rfor/*"` so their sticky
+    // scrub options still apply to rfor's outbound connections.
     if !source_v4.is_empty() {
         writeln!(
             rules,

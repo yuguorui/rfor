@@ -96,9 +96,12 @@ On OpenBSD, `traffic-intercept.mode: auto` (and `tproxy` / `pf`) selects the PF 
 
 Live-tested for IPv4 and IPv6 TCP/UDP (including `bind_range` source preservation when the return path traverses the OpenBSD gateway) on OpenBSD 7.9 and 8.0 (8.0 after syspatch 001-005).
 
-Add this one-time hook to `/etc/pf.conf` (after block rules that should still govern `rfor`'s traffic), then reload PF:
+Add this one-time hook to `/etc/pf.conf` (after `match ... scrub (max-mss ...)` rules and any block rules that should still govern `rfor`'s traffic), then reload PF:
 
 ```pf
+# Place sticky scrub/max-mss rules BEFORE the rfor anchor, because OpenBSD PF
+# only supports divert-reply on `pass` rules (not `match`) and rfor uses
+# `pass out quick ... divert-reply` when bind_range is configured.
 anchor "rfor/*"
 ```
 
