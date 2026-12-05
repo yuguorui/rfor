@@ -38,46 +38,34 @@ mod linux_impl {
 
         let listener = match redirect_listen {
             Some(addr) => TcpListener::bind(addr).await?,
-            None => TcpListener::bind(format!("{}:0", listen_addr)).await?,
+            None => TcpListener::bind(&listen_addr).await?,
         };
 
         let local_addr = listener.local_addr()?;
         let port = local_addr.port();
 
-        let mut accept_task = tokio::spawn(accept_socket_loop(listener, local_addr));
         cleanup_nat_iptables(&proxy_chain).unwrap_or(());
 
         if let Err(err) = set_nat_iptables(
             &proxy_chain,
             port,
             direct_mark,
-            &ports,
+            &ports.to_colon_string(),
             local_traffic,
             &bypass_cidrs,
         )
         .await
         {
             cleanup_nat_iptables(&proxy_chain).unwrap_or(());
-            accept_task.abort();
             return Err(err);
         }
 
         info!("redirect listen: {}", local_addr);
 
-        let result = tokio::select! {
-            res = &mut accept_task => {
-                match res {
-                    Ok(()) => Ok(()),
-                    Err(err) => Err(anyhow::anyhow!("redirect task failed: {}", err)),
-                }
-            },
-            err = crate::utils::receive_signal() => err,
-        };
-        let cleanup_res = cleanup_nat_iptables(&proxy_chain)
-            .map_err(|e| anyhow::anyhow!("failed to clean redirect iptables rules: {}", e));
-        accept_task.abort();
-        cleanup_res?;
-        result
+        // Run accept loop directly so dropping `redirect_worker()` on top-level shutdown
+        // closes the listener immediately before `clean_environment()` removes iptables rules.
+        accept_socket_loop(listener, local_addr).await;
+        Ok(())
     }
 
     async fn accept_socket_loop(listener: tokio::net::TcpListener, listen_addr: SocketAddr) {
@@ -103,13 +91,8 @@ mod linux_impl {
         peer_addr: SocketAddr,
         listen_addr: SocketAddr,
     ) -> Result<()> {
-        use crate::rules::{InboundProtocol, RouteContext, TargetAddr};
-        use crate::utils::{is_valid_domain, transfer_tcp_with_initial_data};
-
-        let Some(sniffed) = crate::sniffer::sniff_tcp(inbound).await? else {
-            return Ok(());
-        };
-        let mut domain = sniffed.host.filter(|s| is_valid_domain(s.host.as_str()));
+        use crate::rules::InboundProtocol;
+        use crate::utils::transfer_tcp_with_initial_data;
 
         let origin_addr = match peer_addr {
             SocketAddr::V4(v4) => SocketAddr::V4(v4),
@@ -148,32 +131,19 @@ mod linux_impl {
             return Ok(());
         }
 
-        // DNS-over-TCP: sniff the queried domain so DNS traffic can be routed
-        // with the regular domain rules.
-        if domain.is_none() && origin_addr.port() == 53 {
-            domain = crate::sniffer::dns_parse::parse_host_tcp(&sniffed.data)
-                .filter(|s| is_valid_domain(s.as_str()))
-                .map(|host| crate::sniffer::SniffedHost {
-                    host,
-                    protocol: Some(crate::sniffer::SniffedProtocol::Dns),
-                });
-        }
-
-        let sniffed_proto = domain.as_ref().and_then(|d| d.protocol);
-        let target_addr = match domain {
-            Some(domain) => TargetAddr::Domain(domain.host, origin_addr.port(), Some(origin_addr)),
-            None => TargetAddr::Ip(origin_addr),
+        let Some(sniffed) = crate::tproxy::common::sniff_tcp_route_with_proto(
+            inbound,
+            peer_addr,
+            origin_addr,
+            InboundProtocol::REDIRECT,
+        )
+        .await?
+        else {
+            return Ok(());
         };
 
-        let rt_context = RouteContext {
-            src_addr: peer_addr,
-            dst_addr: target_addr,
-            inbound_proto: Some(InboundProtocol::REDIRECT),
-            socket_type: crate::rules::SocketType::STREAM,
-            sniffed_proto,
-        };
-
-        transfer_tcp_with_initial_data(inbound, rt_context.to_owned(), sniffed.data)
+        let rt_context = sniffed.context;
+        transfer_tcp_with_initial_data(inbound, rt_context.to_owned(), sniffed.initial_data)
             .await
             .context(format!("Failed request `{}`", rt_context))?;
 

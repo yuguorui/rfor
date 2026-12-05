@@ -128,7 +128,7 @@ fn cleanup_rules(marker: &str) -> Result<()> {
 /// Install the FreeBSD ipfw rules and address table for one rfor instance.
 pub async fn setup(
     tproxy_port: u16,
-    ports: &str,
+    ports: &crate::settings::PortSet,
     local_traffic: bool,
     rule_base: u16,
     chain: &str,
@@ -136,7 +136,7 @@ pub async fn setup(
     udp_enable: bool,
     bypass_cidrs: &crate::settings::BypassCidrs,
 ) -> Result<()> {
-    if ports.trim().is_empty() {
+    if ports.is_empty() {
         return Err(anyhow!(
             "traffic-intercept.ports must not be empty in ipfw mode"
         ));
@@ -185,9 +185,8 @@ pub async fn setup(
             }
         }
 
-        // ipfw uses '-' for port ranges; rfor's config uses the Linux-style ':'
-        // notation shared with the other interception modes.
-        let ipfw_ports = ports.replace(':', "-");
+        // ipfw uses '-' for port ranges.
+        let ipfw_ports = ports.to_dash_string();
         let mut rule = rule_base;
         let mut add_rule = |body: String| -> Result<()> {
             if rule > 65_534 {

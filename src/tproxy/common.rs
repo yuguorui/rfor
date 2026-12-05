@@ -13,12 +13,16 @@ use tokio::sync::mpsc;
 use tracing::{debug, error, warn};
 
 use crate::get_settings;
-use crate::rules::{InboundProtocol, ProxyDgram, RouteContext, SocketType, TargetAddr};
+use crate::rules::{
+    DomainName, InboundProtocol, OutboundTarget, ProxyDgram, RouteContext, SocketType, TargetAddr,
+};
+use crate::settings::{RateLimit, SessionLimit, TimeoutSecs};
 use crate::sniffer::{QuicParseResult, QuicSniAggregator, SniffedHost, SniffedProtocol};
 use crate::stats::UDP_STATS;
-use crate::utils::{is_valid_domain, ToV6SockAddr};
+use crate::utils::ToV6SockAddr;
 
 /// Channel buffer size for forwarding packets to existing UDP sessions.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) const UDP_SESSION_CHANNEL_SIZE: usize = 32;
 
 /// DNS exchanges are request/response flows; use a shorter idle timeout than generic UDP.
@@ -28,7 +32,7 @@ pub(super) const QUIC_SNI_MAX_BUFFERED_PACKETS: usize = 16;
 pub(super) const QUIC_SNI_AGGREGATION_TIMEOUT_MS: u64 = 300;
 
 /// Unmap an IPv4-mapped IPv6 socket address (`::ffff:a.b.c.d`) back to native IPv4.
-pub(super) fn unmap_ipv4_mapped(addr: SocketAddr) -> SocketAddr {
+pub(crate) fn unmap_ipv4_mapped(addr: SocketAddr) -> SocketAddr {
     if let SocketAddr::V6(v6) = addr {
         if let Some(v4) = v6.ip().to_ipv4_mapped() {
             return SocketAddr::V4(SocketAddrV4::new(v4, v6.port()));
@@ -38,7 +42,7 @@ pub(super) fn unmap_ipv4_mapped(addr: SocketAddr) -> SocketAddr {
 }
 
 /// Normalize an IPv4 or IPv6 address into `rfor`'s canonical IPv6 form.
-pub(super) fn canonical_ipv6(ip: IpAddr) -> Ipv6Addr {
+pub(crate) fn canonical_ipv6(ip: IpAddr) -> Ipv6Addr {
     match ip {
         IpAddr::V4(ip) => ip.to_ipv6_mapped(),
         IpAddr::V6(ip) => ip,
@@ -46,7 +50,7 @@ pub(super) fn canonical_ipv6(ip: IpAddr) -> Ipv6Addr {
 }
 
 /// Treat `ECONNREFUSED` on a connected UDP reply socket as normal peer close.
-pub(super) fn is_udp_peer_closed(err: &std::io::Error) -> bool {
+pub(crate) fn is_udp_peer_closed(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::ConnectionRefused
 }
 
@@ -128,7 +132,7 @@ pub(crate) fn recv_udp_msg(fd: i32, buf: &mut [u8]) -> std::io::Result<UdpRecvOu
 /// are ignored without false EOF, sticky `SHUT_RD` EOF returns `Ok(0)`, and
 /// `EPOLLERR` (`ECONNREFUSED`) wakes immediately without spinning.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux", target_os = "freebsd", target_os = "openbsd")), allow(dead_code))]
-pub(super) async fn recv_udp_connected(
+pub(crate) async fn recv_udp_connected(
     sock: &tokio::net::UdpSocket,
     buf: &mut [u8],
 ) -> std::io::Result<usize> {
@@ -159,45 +163,60 @@ pub(super) async fn recv_udp_connected(
 
 /// Choose the UDP idle timeout, applying the shorter DNS timeout only when the
 /// payload itself was identified as DNS.
-pub(super) fn udp_session_timeout(
+pub(crate) fn udp_session_timeout(
     sniffed_proto: Option<SniffedProtocol>,
-    default_timeout_secs: u64,
+    default_timeout: TimeoutSecs,
 ) -> Duration {
     if sniffed_proto == Some(SniffedProtocol::Dns) {
         Duration::from_secs(DNS_UDP_TIMEOUT_SECS)
     } else {
-        Duration::from_secs(default_timeout_secs)
+        default_timeout.as_duration()
     }
 }
 
-pub(super) struct SniffedTcpRoute {
-    pub(super) context: RouteContext,
-    pub(super) initial_data: Vec<u8>,
+pub(crate) struct SniffedTcpRoute {
+    pub(crate) context: RouteContext,
+    pub(crate) initial_data: Vec<u8>,
 }
 
 /// Sniff HTTP/TLS/DNS-over-TCP on an inbound transparent stream and build its `RouteContext`.
-pub(super) async fn sniff_tcp_route<S: AsyncRead + Unpin>(
+pub(crate) async fn sniff_tcp_route<S: AsyncRead + Unpin>(
     inbound: &mut S,
     peer_addr: SocketAddr,
     orig_dst: SocketAddr,
 ) -> std::io::Result<Option<SniffedTcpRoute>> {
+    sniff_tcp_route_with_proto(inbound, peer_addr, orig_dst, InboundProtocol::TPROXY).await
+}
+
+/// Sniff HTTP/TLS/DNS-over-TCP on an inbound stream with an explicit `InboundProtocol`.
+pub(crate) async fn sniff_tcp_route_with_proto<S: AsyncRead + Unpin>(
+    inbound: &mut S,
+    peer_addr: SocketAddr,
+    orig_dst: SocketAddr,
+    inbound_proto: InboundProtocol,
+) -> std::io::Result<Option<SniffedTcpRoute>> {
     let Some(sniffed) = crate::sniffer::sniff_tcp(inbound).await? else {
         return Ok(None);
     };
-    let mut domain = sniffed.host.filter(|s| is_valid_domain(s.host.as_str()));
+    let mut domain = sniffed.host.and_then(|s| {
+        DomainName::try_from(s.host.as_str())
+            .ok()
+            .map(|name| (name, s.protocol))
+    });
 
     if domain.is_none() && orig_dst.port() == 53 {
         domain = crate::sniffer::dns_parse::parse_host_tcp(&sniffed.data)
-            .filter(|s| is_valid_domain(s.as_str()))
-            .map(|host| SniffedHost {
-                host,
-                protocol: Some(SniffedProtocol::Dns),
-            });
+            .and_then(|s| DomainName::try_from(s.as_str()).ok())
+            .map(|name| (name, Some(SniffedProtocol::Dns)));
     }
 
-    let sniffed_proto = domain.as_ref().and_then(|d| d.protocol);
+    let sniffed_proto = domain.as_ref().and_then(|(_, proto)| *proto);
     let target_addr = match domain {
-        Some(domain) => TargetAddr::Domain(domain.host, orig_dst.port(), Some(orig_dst)),
+        Some((name, _)) => TargetAddr::Domain {
+            name,
+            port: orig_dst.port(),
+            resolved: Some(orig_dst),
+        },
         None => TargetAddr::Ip(orig_dst),
     };
 
@@ -205,7 +224,7 @@ pub(super) async fn sniff_tcp_route<S: AsyncRead + Unpin>(
         context: RouteContext {
             src_addr: peer_addr,
             dst_addr: target_addr,
-            inbound_proto: Some(InboundProtocol::TPROXY),
+            inbound_proto: Some(inbound_proto),
             socket_type: SocketType::STREAM,
             sniffed_proto,
         },
@@ -213,12 +232,14 @@ pub(super) async fn sniff_tcp_route<S: AsyncRead + Unpin>(
     }))
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Clone, Copy, Eq, Hash, PartialEq)]
 struct UdpSessionKey {
     source: SocketAddr,
     target: SocketAddr,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl UdpSessionKey {
     fn new(source: SocketAddr, target: SocketAddr) -> Self {
         Self {
@@ -228,25 +249,31 @@ impl UdpSessionKey {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 struct UdpSessionId(u64);
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 static NEXT_UDP_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn next_udp_session_id() -> UdpSessionId {
     UdpSessionId(NEXT_UDP_SESSION_ID.fetch_add(1, Ordering::Relaxed))
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 struct UdpSessionEntry {
     id: UdpSessionId,
     packet_tx: mpsc::Sender<bytes::Bytes>,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 struct UdpSessionTable {
     sessions: DashMap<UdpSessionKey, UdpSessionEntry>,
     track_stats: bool,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl UdpSessionTable {
     fn new(track_stats: bool) -> Self {
         Self {
@@ -260,7 +287,7 @@ impl UdpSessionTable {
         source_sockaddr: SocketAddr,
         target_sockaddr: SocketAddr,
         prefilled_data: bytes::Bytes,
-        max_sessions: usize,
+        max_sessions: SessionLimit,
     ) -> Option<NewUdpSession> {
         let pkt_len = prefilled_data.len();
         let session_key = UdpSessionKey::new(source_sockaddr, target_sockaddr);
@@ -290,7 +317,7 @@ impl UdpSessionTable {
             }
         }
 
-        if max_sessions > 0 && self.sessions.len() >= max_sessions {
+        if max_sessions.is_reached(self.sessions.len()) {
             let label = if self.track_stats {
                 "udp relay"
             } else {
@@ -345,6 +372,7 @@ impl UdpSessionTable {
 
 /// Removes the session and updates stats when the relay task exits, including
 /// early error/panic exits. Only removes the matching generation.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 #[must_use = "the lease must be held for the lifetime of the relay task"]
 pub(super) struct UdpSessionLease {
     table: &'static UdpSessionTable,
@@ -352,6 +380,7 @@ pub(super) struct UdpSessionLease {
     id: UdpSessionId,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 impl UdpSessionLease {
     fn new(table: &'static UdpSessionTable, key: UdpSessionKey, id: UdpSessionId) -> Self {
         if table.track_stats {
@@ -372,17 +401,17 @@ impl Drop for UdpSessionLease {
     }
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 static UDP_SESSIONS: Lazy<UdpSessionTable> = Lazy::new(|| UdpSessionTable::new(true));
 
-#[cfg(target_os = "macos")]
-static BYPASS_UDP_SESSIONS: Lazy<UdpSessionTable> = Lazy::new(|| UdpSessionTable::new(false));
-
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) struct NewUdpSession {
     pub(super) packet_rx: mpsc::Receiver<bytes::Bytes>,
     pub(super) lease: UdpSessionLease,
     pub(super) active_sessions: usize,
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 fn handle_forward_result(
     res: std::result::Result<(), mpsc::error::TrySendError<bytes::Bytes>>,
     id: UdpSessionId,
@@ -411,25 +440,14 @@ fn handle_forward_result(
 
 /// Route an incoming UDP packet into an active session channel or create a new
 /// session when `max_sessions` allows.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) fn dispatch_udp_session(
     source_sockaddr: SocketAddr,
     target_sockaddr: SocketAddr,
     prefilled_data: bytes::Bytes,
-    max_sessions: usize,
+    max_sessions: SessionLimit,
 ) -> Option<NewUdpSession> {
     UDP_SESSIONS.dispatch(source_sockaddr, target_sockaddr, prefilled_data, max_sessions)
-}
-
-/// Route a non-intercepted macOS UDP packet into a dedicated bypass session table
-/// excluded from `udp_max_sessions` limits and `UDP_STATS` accounting.
-#[cfg(target_os = "macos")]
-pub(super) fn dispatch_bypass_udp_session(
-    source_sockaddr: SocketAddr,
-    target_sockaddr: SocketAddr,
-    prefilled_data: bytes::Bytes,
-    max_sessions: usize,
-) -> Option<NewUdpSession> {
-    BYPASS_UDP_SESSIONS.dispatch(source_sockaddr, target_sockaddr, prefilled_data, max_sessions)
 }
 
 async fn sniff_host_with_quic_aggregation(
@@ -539,21 +557,28 @@ async fn sniff_host_with_quic_aggregation(
     (None, buffered_packets)
 }
 
-pub(super) enum UdpRouteOutcome {
+pub(crate) enum UdpRouteOutcome {
     Empty,
     Dropped {
         nxdomain_reply: Option<Vec<u8>>,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        dst_addr: TargetAddr,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        outbound_name: String,
     },
     Ready {
         target_socket: Box<dyn ProxyDgram>,
         dst_addr: TargetAddr,
         sniffed_proto: Option<SniffedProtocol>,
         buffered_packets: Vec<bytes::Bytes>,
+        #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+        outbound_name: String,
+        is_proxy: bool,
     },
 }
 
 /// Sniff UDP payloads (DNS / QUIC / fallback) and resolve the outbound `ProxyDgram`.
-pub(super) async fn prepare_udp_route(
+pub(crate) async fn prepare_udp_route(
     packet_rx: &mut mpsc::Receiver<bytes::Bytes>,
     source_sockaddr: SocketAddr,
     target_sockaddr: SocketAddr,
@@ -566,32 +591,55 @@ pub(super) async fn prepare_udp_route(
     }
 
     let sniffed_proto = host.as_ref().and_then(|h| h.protocol);
-    let dst_addr = match host {
+    let dst_addr = match host.and_then(|h| DomainName::try_from(h.host.as_str()).ok()) {
         None => TargetAddr::Ip(wire_target),
-        Some(host) => TargetAddr::Domain(host.host, target_sockaddr.port(), Some(target_sockaddr)),
+        Some(name) => TargetAddr::Domain {
+            name,
+            port: target_sockaddr.port(),
+            resolved: Some(target_sockaddr),
+        },
     };
 
-    let target_socket = match get_settings()
-        .read()
-        .await
-        .routetable
-        .get_dgram_sock(&RouteContext {
-            src_addr: source_sockaddr,
-            dst_addr: dst_addr.clone(),
-            inbound_proto: Some(InboundProtocol::TPROXY),
-            socket_type: SocketType::DGRAM,
-            sniffed_proto,
-        })
-        .await
+    let ctx = RouteContext {
+        src_addr: source_sockaddr,
+        dst_addr: dst_addr.clone(),
+        inbound_proto: Some(InboundProtocol::TPROXY),
+        socket_type: SocketType::DGRAM,
+        sniffed_proto,
+    };
+
+    // Resolve synchronously and drop the SETTINGS read guard before any async DNS /
+    // SOCKS5 handshake or socket-mark lookup so concurrent reloads can never deadlock.
+    let (outbound, debug_timing, disable_ipv6, route_dur) = {
+        let settings = get_settings().read().await;
+        let (outbound, dur) = settings.routetable.resolve_dgram_outbound(&ctx)?;
+        (outbound, settings.debug, settings.disable_ipv6, dur)
+    };
+    let outbound_name = outbound.name().to_string();
+    let is_drop = matches!(outbound.target(), OutboundTarget::Drop);
+    let is_proxy = matches!(outbound.target(), OutboundTarget::Socks5(_));
+
+    let target_socket = match crate::rules::RouteTable::connect_dgram_outbound(
+        outbound,
+        &ctx,
+        debug_timing,
+        disable_ipv6,
+        route_dur,
+    )
+    .await
     {
         Ok(sock) => sock,
-        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-            let nxdomain_reply = if dns_drop_nxdomain {
-                crate::sniffer::dns_parse::build_nxdomain_response(&buffered_packets[0])
-            } else {
-                None
-            };
-            return Ok(UdpRouteOutcome::Dropped { nxdomain_reply });
+        Err(_) if is_drop => {
+            let nxdomain_reply = build_dns_drop_reply(
+                dns_drop_nxdomain,
+                sniffed_proto,
+                &buffered_packets[0],
+            );
+            return Ok(UdpRouteOutcome::Dropped {
+                nxdomain_reply,
+                dst_addr,
+                outbound_name,
+            });
         }
         Err(err) => return Err(err.into()),
     };
@@ -601,19 +649,41 @@ pub(super) async fn prepare_udp_route(
         dst_addr,
         sniffed_proto,
         buffered_packets,
+        outbound_name,
+        is_proxy,
     })
+}
+
+/// Only synthesize an NXDOMAIN response when `drop-reply.dns: nxdomain` is enabled
+/// AND the dropped payload was actually identified as DNS.
+pub(crate) fn build_dns_drop_reply(
+    dns_drop_nxdomain: bool,
+    sniffed_proto: Option<SniffedProtocol>,
+    first_packet: &[u8],
+) -> Option<Vec<u8>> {
+    if dns_drop_nxdomain && sniffed_proto == Some(SniffedProtocol::Dns) {
+        crate::sniffer::dns_parse::build_nxdomain_response(first_packet)
+    } else {
+        None
+    }
 }
 
 /// Extract an IP address from a `ProxyDgram` response target, warning when
 /// full-cone NAT encounters an unresolved domain response.
-pub(super) fn extract_udp_response_ip(addr: &TargetAddr) -> Option<SocketAddr> {
+pub(crate) fn extract_udp_response_ip(addr: &TargetAddr) -> Option<SocketAddr> {
     match addr {
         TargetAddr::Ip(ip) => Some(*ip),
-        TargetAddr::Domain(_, _, Some(ip)) => Some(*ip),
-        TargetAddr::Domain(domain, port, None) => {
+        TargetAddr::Domain {
+            resolved: Some(ip), ..
+        } => Some(*ip),
+        TargetAddr::Domain {
+            name,
+            port,
+            resolved: None,
+        } => {
             warn!(
                 "udp relay (fullcone): received response from domain {}:{} without resolved IP",
-                domain, port
+                name, port
             );
             None
         }
@@ -621,28 +691,29 @@ pub(super) fn extract_udp_response_ip(addr: &TargetAddr) -> Option<SocketAddr> {
 }
 
 /// Token-bucket rate limiter (refilled per second) for new full-cone peer state.
-pub(super) struct FullconeRateLimiter {
+pub(crate) struct FullconeRateLimiter {
     tokens: u32,
     last_refill: Instant,
-    max_tokens: u32,
+    limit: RateLimit,
 }
 
 impl FullconeRateLimiter {
-    pub(super) fn new(rate: u32) -> Self {
+    pub(crate) fn new(limit: RateLimit) -> Self {
+        let initial = limit.get().map_or(0, std::num::NonZeroU32::get);
         Self {
-            tokens: rate,
+            tokens: initial,
             last_refill: Instant::now(),
-            max_tokens: rate,
+            limit,
         }
     }
 
-    pub(super) fn try_acquire(&mut self) -> bool {
-        if self.max_tokens == 0 {
+    pub(crate) fn try_acquire(&mut self) -> bool {
+        let Some(max_tokens) = self.limit.get().map(std::num::NonZeroU32::get) else {
             return true;
-        }
+        };
         let now = Instant::now();
         if now.duration_since(self.last_refill).as_secs() >= 1 {
-            self.tokens = self.max_tokens;
+            self.tokens = max_tokens;
             self.last_refill = now;
         }
         if self.tokens > 0 {
@@ -710,7 +781,8 @@ mod tests {
         let src2: SocketAddr = "127.0.0.1:65202".parse().unwrap();
         let dst2: SocketAddr = "127.0.0.1:65203".parse().unwrap();
 
-        let mut s1 = dispatch_udp_session(src1, dst1, bytes::Bytes::from_static(b"one"), 1)
+        let limit_one = SessionLimit::from_raw(1);
+        let mut s1 = dispatch_udp_session(src1, dst1, bytes::Bytes::from_static(b"one"), limit_one)
             .expect("first session should be created");
         assert_eq!(
             s1.packet_rx.try_recv().unwrap(),
@@ -718,64 +790,28 @@ mod tests {
         );
 
         // Existing session still receives packets even while max_sessions == 1 is reached.
-        assert!(dispatch_udp_session(src1, dst1, bytes::Bytes::from_static(b"two"), 1).is_none());
+        assert!(
+            dispatch_udp_session(src1, dst1, bytes::Bytes::from_static(b"two"), limit_one)
+                .is_none()
+        );
         assert_eq!(
             s1.packet_rx.try_recv().unwrap(),
             bytes::Bytes::from_static(b"two")
         );
 
         // New session is rejected when active session count >= max_sessions.
-        assert!(dispatch_udp_session(src2, dst2, bytes::Bytes::from_static(b"blocked"), 1).is_none());
+        assert!(
+            dispatch_udp_session(src2, dst2, bytes::Bytes::from_static(b"blocked"), limit_one)
+                .is_none()
+        );
 
         drop(s1.lease);
         drop(s1.packet_rx);
 
         // Replacement session is allowed once the prior lease drops.
-        let s2 = dispatch_udp_session(src2, dst2, bytes::Bytes::from_static(b"ok"), 1)
+        let s2 = dispatch_udp_session(src2, dst2, bytes::Bytes::from_static(b"ok"), limit_one)
             .expect("second session should be created after first lease drops");
         drop(s2.lease);
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn bypass_udp_sessions_are_isolated_from_intercepted_limit() {
-        let _guard = UDP_SESSION_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let b_src: SocketAddr = "127.0.0.1:65300".parse().unwrap();
-        let b_dst: SocketAddr = "127.0.0.1:65301".parse().unwrap();
-        let b2_src: SocketAddr = "127.0.0.1:65304".parse().unwrap();
-        let b2_dst: SocketAddr = "127.0.0.1:65305".parse().unwrap();
-        let i_src: SocketAddr = "127.0.0.1:65302".parse().unwrap();
-        let i_dst: SocketAddr = "127.0.0.1:65303".parse().unwrap();
-
-        let b_session = dispatch_bypass_udp_session(b_src, b_dst, bytes::Bytes::from_static(b"b"), 1)
-            .expect("bypass session should be created");
-        assert!(BYPASS_UDP_SESSIONS
-            .sessions
-            .contains_key(&UdpSessionKey::new(b_src, b_dst)));
-
-        // Bypass cap prevents unbounded task accumulation when max_sessions == 1.
-        assert!(
-            dispatch_bypass_udp_session(b2_src, b2_dst, bytes::Bytes::from_static(b"b2"), 1)
-                .is_none(),
-            "second bypass session exceeded max_sessions == 1"
-        );
-
-        // Intercepted session pool with max_sessions == 1 must still succeed.
-        let i_session = dispatch_udp_session(i_src, i_dst, bytes::Bytes::from_static(b"i"), 1)
-            .expect("bypass session must not consume intercepted quota");
-        drop(i_session.lease);
-
-        drop(b_session.lease);
-        assert!(!BYPASS_UDP_SESSIONS
-            .sessions
-            .contains_key(&UdpSessionKey::new(b_src, b_dst)));
-
-        let b2_session =
-            dispatch_bypass_udp_session(b2_src, b2_dst, bytes::Bytes::from_static(b"b2"), 1)
-                .expect("bypass session should succeed after previous lease drops");
-        drop(b2_session.lease);
     }
 
     #[cfg(unix)]
@@ -836,14 +872,38 @@ mod tests {
 
     #[test]
     fn fullcone_rate_limiter_enforces_rate_and_allows_zero_unlimited() {
-        let mut limited = FullconeRateLimiter::new(2);
+        let mut limited = FullconeRateLimiter::new(RateLimit::from_raw(2));
         assert!(limited.try_acquire());
         assert!(limited.try_acquire());
         assert!(!limited.try_acquire());
 
-        let mut unlimited = FullconeRateLimiter::new(0);
+        let mut unlimited = FullconeRateLimiter::new(RateLimit::unlimited());
         for _ in 0..10 {
             assert!(unlimited.try_acquire());
         }
+    }
+
+    #[test]
+    fn drop_reply_dns_only_fires_for_sniffed_dns_protocol() {
+        // Construct a valid DNS query packet so build_nxdomain_response would succeed if called.
+        let mut dns_pkt = Vec::new();
+        dns_pkt.extend_from_slice(&0x1234u16.to_be_bytes());
+        dns_pkt.extend_from_slice(&0x0100u16.to_be_bytes());
+        dns_pkt.extend_from_slice(&1u16.to_be_bytes());
+        dns_pkt.extend_from_slice(&0u16.to_be_bytes());
+        dns_pkt.extend_from_slice(&0u16.to_be_bytes());
+        dns_pkt.extend_from_slice(&0u16.to_be_bytes());
+        dns_pkt.push(7);
+        dns_pkt.extend_from_slice(b"example");
+        dns_pkt.push(3);
+        dns_pkt.extend_from_slice(b"com");
+        dns_pkt.push(0);
+        dns_pkt.extend_from_slice(&1u16.to_be_bytes());
+        dns_pkt.extend_from_slice(&1u16.to_be_bytes());
+
+        assert!(build_dns_drop_reply(true, Some(SniffedProtocol::Dns), &dns_pkt).is_some());
+        assert!(build_dns_drop_reply(false, Some(SniffedProtocol::Dns), &dns_pkt).is_none());
+        assert!(build_dns_drop_reply(true, None, &dns_pkt).is_none());
+        assert!(build_dns_drop_reply(true, Some(SniffedProtocol::QuicV1), &dns_pkt).is_none());
     }
 }

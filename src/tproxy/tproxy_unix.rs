@@ -212,20 +212,15 @@ pub async fn tproxy_worker() -> Result<()> {
     }
     info!("tproxy listen: {}", listen_addr);
 
-    let result = tokio::select! {
-        result = async {
-            loop {
-                match tasks.join_next().await {
-                    Some(Ok(Ok(()))) => continue,
-                    Some(Ok(Err(err))) => break Err(err),
-                    Some(Err(err)) => {
-                        break Err(anyhow!("tproxy task failed: {}", err))
-                    }
-                    None => break Ok(()),
-                }
+    let result = loop {
+        match tasks.join_next().await {
+            Some(Ok(Ok(()))) => continue,
+            Some(Ok(Err(err))) => break Err(err),
+            Some(Err(err)) => {
+                break Err(anyhow!("tproxy task failed: {}", err))
             }
-        } => result,
-        err = crate::utils::receive_signal() => err,
+            None => break Ok(()),
+        }
     };
 
     let cleanup_res = clean_environment().await;
@@ -580,7 +575,7 @@ fn is_fatal_udp_listener_error(err: &std::io::Error) -> bool {
 async fn udp_socket_loop(
     udp_socket: UdpSocket,
     listen_addr: std::net::SocketAddr,
-    max_sessions: usize,
+    max_sessions: crate::settings::SessionLimit,
 ) -> Result<()> {
     use std::os::unix::io::AsRawFd;
     use tokio::io::Interest;
@@ -826,7 +821,7 @@ async fn relay_udp_packet(
     // A native AF_INET socket cannot use an IPv4-mapped IPv6 address.
     let wire_target = udp_native_sockaddr(target_sockaddr, disable_ipv6);
 
-    let (target_socket, dst_addr, sniffed_proto, buffered_packets) =
+    let (target_socket, dst_addr, sniffed_proto, buffered_packets, is_proxy) =
         match common::prepare_udp_route(
             &mut packet_rx,
             source_sockaddr,
@@ -837,7 +832,7 @@ async fn relay_udp_packet(
         .await?
         {
             common::UdpRouteOutcome::Empty => return Ok(()),
-            common::UdpRouteOutcome::Dropped { nxdomain_reply } => {
+            common::UdpRouteOutcome::Dropped { nxdomain_reply, .. } => {
                 // Reply from the original DNS server's address, like the normal
                 // relay path does with source_socket.
                 if let Some(resp) = nxdomain_reply {
@@ -863,7 +858,9 @@ async fn relay_udp_packet(
                 dst_addr,
                 sniffed_proto,
                 buffered_packets,
-            } => (target_socket, dst_addr, sniffed_proto, buffered_packets),
+                is_proxy,
+                ..
+            } => (target_socket, dst_addr, sniffed_proto, buffered_packets, is_proxy),
         };
 
     // Prepare the intermediate socket which is connected to the source, which should bind to the target address,
@@ -880,10 +877,18 @@ async fn relay_udp_packet(
             )
         })?;
 
+    // Preserve sniffed domain names (e.g. QUIC SNI) for SOCKS5 upstreams while keeping
+    // DNS queries addressed to the original DNS server IP (`wire_target`).
+    let send_target = if sniffed_proto == Some(crate::sniffer::SniffedProtocol::Dns) {
+        crate::rules::TargetAddr::Ip(wire_target)
+    } else {
+        dst_addr.clone()
+    };
+
     // Send all buffered packets (including the initial packet)
     for packet in &buffered_packets {
         target_socket
-            .send_to(packet, crate::rules::TargetAddr::Ip(wire_target))
+            .send_to(packet, send_target.clone())
             .await?;
 
         // Track packet bytes
@@ -902,7 +907,7 @@ async fn relay_udp_packet(
     // Apply the shorter DNS timeout only after the payload has been identified
     // as DNS; do not infer the protocol from the destination port.
     let timeout = common::udp_session_timeout(sniffed_proto, udp_timeout);
-    let socket_idle_timeout = std::time::Duration::from_secs(fullcone_socket_timeout);
+    let socket_idle_timeout = fullcone_socket_timeout.as_duration();
     let sleep = tokio::time::sleep(timeout);
     tokio::pin!(sleep);
 
@@ -911,14 +916,14 @@ async fn relay_udp_packet(
     tokio::pin!(cleanup_interval);
 
     const BUFFER_SIZE: usize = 0x10000;
-    let mut dst_buffer = [0 as u8; BUFFER_SIZE];
-    let mut src_buffer = [0 as u8; BUFFER_SIZE];
+    let mut dst_buffer = vec![0u8; BUFFER_SIZE];
+    let mut src_buffer = vec![0u8; BUFFER_SIZE];
     loop {
         tokio::select! {
             // Handle packets forwarded from other tasks via channel
             Some(packet) = packet_rx.recv() => {
                 sleep.as_mut().set(tokio::time::sleep(timeout));
-                match target_socket.send_to(&packet, crate::rules::TargetAddr::Ip(wire_target)).await {
+                match target_socket.send_to(&packet, send_target.clone()).await {
                     Ok(_) => {
                         UDP_STATS.add_bytes(packet.len() as u64);
                         debug!("udp relay (forwarded): {:?} -> {} with bytes {}",
@@ -940,7 +945,7 @@ async fn relay_udp_packet(
                     }
                     Ok(size) => {
                         sleep.as_mut().set(tokio::time::sleep(timeout));
-                        match target_socket.send_to(&src_buffer[..size], crate::rules::TargetAddr::Ip(wire_target)).await {
+                        match target_socket.send_to(&src_buffer[..size], send_target.clone()).await {
                             Ok(_) => {
                                 UDP_STATS.add_bytes(size as u64);
                                 debug!("udp relay: {:?} -> {} with bytes {}", source_sockaddr, &dst_addr, size);
@@ -974,80 +979,89 @@ async fn relay_udp_packet(
                         break;
                     }
                     Ok((size, addr)) => {
-                        // Note: full-cone NAT requires IP addresses rather than unresolved domain names.
-                        let response_addr = common::extract_udp_response_ip(&addr);
+                        let matches_sent_domain = match (&addr, &send_target) {
+                            (
+                                crate::rules::TargetAddr::Domain { name: rname, port: rport, .. },
+                                crate::rules::TargetAddr::Domain { name: sname, port: sport, .. },
+                            ) => rname == sname && rport == sport,
+                            _ => false,
+                        };
 
-                        let r = match response_addr {
-                            Some(resp_ip) => {
-                                let is_expected_target = resp_ip.to_ipv6_sockaddr() == target_sockaddr.to_ipv6_sockaddr();
+                        let r = if matches_sent_domain {
+                            source_socket.send(&dst_buffer[..size]).await
+                        } else if let Some(resp_ip) = common::extract_udp_response_ip(&addr) {
+                            let is_expected_target = resp_ip.to_ipv6_sockaddr() == target_sockaddr.to_ipv6_sockaddr();
 
-                                if is_expected_target {
-                                    source_socket.send(&dst_buffer[..size]).await
-                                } else if udp_fullcone {
-                                    // Full-cone NAT: accept packets from non-original addresses
+                            if is_expected_target
+                                || (is_proxy
+                                    && !udp_fullcone
+                                    && matches!(send_target, crate::rules::TargetAddr::Domain { .. })
+                                    && resp_ip.port() == target_sockaddr.port())
+                            {
+                                source_socket.send(&dst_buffer[..size]).await
+                            } else if udp_fullcone {
+                                // Full-cone NAT: accept packets from non-original addresses
 
-                                    match socket_sets.get_mut(&resp_ip) {
-                                        Some(entry) => {
-                                            // Update last active time
-                                            entry.last_active = Instant::now();
-                                            entry.socket.send(&dst_buffer[..size]).await
-                                        }
-                                        None => {
-                                            // Rate limit check for new socket creation
-                                            if !rate_limiter.try_acquire() {
-                                                Ok(0)
-                                            } else {
-                                                    // Check if we've reached the maximum number of sockets
-                                                    if fullcone_max_sockets > 0 && socket_sets.len() >= fullcone_max_sockets {
-                                                        // Evict the least recently used socket
-                                                        if let Some(oldest_addr) = socket_sets
-                                                            .iter()
-                                                            .min_by_key(|(_, entry)| entry.last_active)
-                                                            .map(|(addr, _)| *addr)
-                                                        {
-                                                            socket_sets.remove(&oldest_addr);
+                                match socket_sets.get_mut(&resp_ip) {
+                                    Some(entry) => {
+                                        // Update last active time
+                                        entry.last_active = Instant::now();
+                                        entry.socket.send(&dst_buffer[..size]).await
+                                    }
+                                    None => {
+                                        // Rate limit check for new socket creation
+                                        if !rate_limiter.try_acquire() {
+                                            Ok(0)
+                                        } else {
+                                                // Check if we've reached the maximum number of sockets
+                                                if fullcone_max_sockets.is_reached(socket_sets.len()) {
+                                                    // Evict the least recently used socket
+                                                    if let Some(oldest_addr) = socket_sets
+                                                        .iter()
+                                                        .min_by_key(|(_, entry)| entry.last_active)
+                                                        .map(|(addr, _)| *addr)
+                                                    {
+                                                        socket_sets.remove(&oldest_addr);
+                                                    }
+                                                }
+
+                                            // Create new socket with graceful error handling
+                                            match udp_socket_bind_to_any_with_flag(resp_ip, disable_ipv6).await {
+                                                Ok(sock) => {
+                                                    match sock
+                                                        .connect(udp_native_sockaddr(
+                                                            source_sockaddr,
+                                                            disable_ipv6,
+                                                        ))
+                                                        .await
+                                                    {
+                                                        Ok(_) => {
+                                                            let ret = sock.send(&dst_buffer[..size]).await;
+                                                            socket_sets.insert(resp_ip, FullconeSocketEntry {
+                                                                socket: sock,
+                                                                last_active: Instant::now(),
+                                                            });
+                                                            ret
+                                                        }
+                                                        Err(e) => {
+                                                            warn!("Failed to connect fullcone socket to source {}: {}", source_sockaddr, e);
+                                                            Ok(0)
                                                         }
                                                     }
-
-                                                // Create new socket with graceful error handling
-                                                match udp_socket_bind_to_any_with_flag(resp_ip, disable_ipv6).await {
-                                                    Ok(sock) => {
-                                                        match sock
-                                                            .connect(udp_native_sockaddr(
-                                                                source_sockaddr,
-                                                                disable_ipv6,
-                                                            ))
-                                                            .await
-                                                        {
-                                                            Ok(_) => {
-                                                                let ret = sock.send(&dst_buffer[..size]).await;
-                                                                socket_sets.insert(resp_ip, FullconeSocketEntry {
-                                                                    socket: sock,
-                                                                    last_active: Instant::now(),
-                                                                });
-                                                                ret
-                                                            }
-                                                            Err(e) => {
-                                                                warn!("Failed to connect fullcone socket to source {}: {}", source_sockaddr, e);
-                                                                Ok(0)
-                                                            }
-                                                        }
-                                                    }
-                                                    Err(e) => {
-                                                        warn!("Failed to create fullcone socket for {}: {}", resp_ip, e);
-                                                        Ok(0) // Don't break the session, just skip this packet
-                                                    }
+                                                }
+                                                Err(e) => {
+                                                    warn!("Failed to create fullcone socket for {}: {}", resp_ip, e);
+                                                    Ok(0) // Don't break the session, just skip this packet
                                                 }
                                             }
                                         }
                                     }
-                                } else {
-                                    Ok(0 as usize)
                                 }
-                            }
-                            None => {
+                            } else {
                                 Ok(0 as usize)
                             }
+                        } else {
+                            Ok(0 as usize)
                         };
 
                         match r {
@@ -1872,7 +1886,7 @@ async fn environment_setup(listen_addr: std::net::SocketAddr) -> Result<()> {
                 port,
                 proxy_mark,
                 direct_mark,
-                &ports,
+                &ports.to_colon_string(),
                 local_traffic,
                 &bypass_cidrs,
             )
@@ -1932,7 +1946,7 @@ async fn environment_setup(listen_addr: std::net::SocketAddr) -> Result<()> {
             );
             let bind_ranges: Vec<ipnet::Ipv6Net> = settings
                 .routetable
-                .outbounds
+                .outbounds()
                 .iter()
                 .filter_map(|outbound| outbound.bind_range.as_ref())
                 .flat_map(|range| range.iter())

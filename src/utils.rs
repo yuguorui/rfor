@@ -11,7 +11,6 @@ use crate::get_settings;
 use crate::stats::TCP_STATS;
 
 
-use anyhow::anyhow;
 #[cfg(target_os = "linux")]
 use std::io;
 use tokio::io::AsyncWriteExt;
@@ -61,10 +60,26 @@ impl ToV6SockAddr for SocketAddr {
 }
 
 pub fn is_valid_domain(domain: &str) -> bool {
-    if domain.contains(" ") || !domain.contains(".") {
+    let trimmed = domain.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 || !trimmed.contains('.') {
         return false;
     }
-    return true;
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    trimmed.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
 }
 
 pub fn to_io_err(sock_err: fast_socks5::SocksError) -> std::io::Error {
@@ -82,33 +97,83 @@ pub async fn transfer_tcp(in_sock: &mut TcpStream, rt_context: RouteContext) -> 
     transfer_tcp_with_initial_data(in_sock, rt_context, Vec::new()).await
 }
 
-async fn connect_outbound_and_write_initial(
+const TCP_RELAY_BUF_SIZE: usize = 64 * 1024;
+
+async fn connect_resolved_outbound_and_write_initial(
+    outbound: crate::rules::ResolvedOutbound,
     rt_context: &RouteContext,
+    debug: bool,
+    disable_ipv6: bool,
+    route_dur: std::time::Duration,
     initial_data: &[u8],
 ) -> Result<Option<TcpStream>> {
-    let mut out_sock = match get_settings()
-        .read()
-        .await
-        .routetable
-        .get_tcp_sock(rt_context)
-        .await
+    let is_drop = matches!(outbound.target(), crate::rules::OutboundTarget::Drop);
+
+    let mut out_sock = match crate::rules::RouteTable::connect_tcp_outbound(
+        outbound,
+        rt_context,
+        debug,
+        disable_ipv6,
+        route_dur,
+    )
+    .await
     {
         Ok(sock) => sock,
-        Err(err) => match err.kind() {
-            std::io::ErrorKind::PermissionDenied => {
-                return Ok(None);
-            }
-            _ => {
-                return Err(err.into());
-            }
-        },
+        Err(_) if is_drop => return Ok(None),
+        Err(err) => return Err(err.into()),
     };
 
+    let _ = out_sock.set_nodelay(true);
     setup_tcp_keepalive(&out_sock);
     if !initial_data.is_empty() {
         out_sock.write_all(initial_data).await?;
     }
     Ok(Some(out_sock))
+}
+
+async fn connect_outbound_and_write_initial(
+    rt_context: &RouteContext,
+    initial_data: &[u8],
+) -> Result<Option<TcpStream>> {
+    // Resolve route synchronously and drop the global SETTINGS read lock
+    // before performing any async DNS, TCP connect, or SOCKS5 handshake.
+    let (outbound, debug, disable_ipv6, route_dur) = {
+        let settings = get_settings().read().await;
+        let (outbound, dur) = settings.routetable.resolve_tcp_outbound(rt_context)?;
+        (outbound, settings.debug, settings.disable_ipv6, dur)
+    };
+    connect_resolved_outbound_and_write_initial(
+        outbound,
+        rt_context,
+        debug,
+        disable_ipv6,
+        route_dur,
+        initial_data,
+    )
+    .await
+}
+
+struct TcpSessionStatsGuard {
+    bytes: u64,
+}
+
+impl TcpSessionStatsGuard {
+    fn start(initial_bytes: u64) -> Self {
+        TCP_STATS.session_start();
+        Self {
+            bytes: initial_bytes,
+        }
+    }
+
+    fn set_bytes(&mut self, bytes: u64) {
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for TcpSessionStatsGuard {
+    fn drop(&mut self) {
+        TCP_STATS.session_end(self.bytes);
+    }
 }
 
 pub async fn transfer_tcp_with_initial_data(
@@ -122,15 +187,15 @@ pub async fn transfer_tcp_with_initial_data(
         return Ok(());
     };
 
+    let _ = in_sock.set_nodelay(true);
     setup_tcp_keepalive(in_sock);
 
     let initial_bytes = initial_data.len() as u64;
     drop(initial_data);
 
-    // Track session start
-    TCP_STATS.session_start();
+    let mut stats_guard = TcpSessionStatsGuard::start(initial_bytes);
 
-    // Use zero-copy splice on Linux, fallback to tokio copy on other platforms
+    // Use zero-copy splice on Linux, fallback to larger-buffer tokio copy on other platforms
     #[cfg(target_os = "linux")]
     let bytes_transferred = match _copy_bidirectional(in_sock, &mut out_sock).await {
         Ok(bytes) => bytes,
@@ -138,18 +203,73 @@ pub async fn transfer_tcp_with_initial_data(
     };
 
     #[cfg(not(target_os = "linux"))]
-    let bytes_transferred = match tokio::io::copy_bidirectional(in_sock, &mut out_sock).await {
+    let bytes_transferred = match tokio::io::copy_bidirectional_with_sizes(
+        in_sock,
+        &mut out_sock,
+        TCP_RELAY_BUF_SIZE,
+        TCP_RELAY_BUF_SIZE,
+    )
+    .await
+    {
         Ok((from_client, from_server)) => from_client + from_server,
         Err(_) => 0,
     };
 
-    // Track session end with bytes transferred
-    TCP_STATS.session_end(initial_bytes + bytes_transferred);
+    stats_guard.set_bytes(initial_bytes + bytes_transferred);
 
     Ok(())
 }
 
-/// Relay a generic async stream (such as a userspace `utun` TCP flow) to the
+/// Relay a generic async stream (such as a macOS `NEAppProxyTCPFlow`) to a
+/// pre-resolved outbound without repeating route lookup or holding `SETTINGS`.
+pub async fn transfer_stream_with_outbound<S>(
+    in_sock: &mut S,
+    rt_context: RouteContext,
+    initial_data: Vec<u8>,
+    outbound: crate::rules::ResolvedOutbound,
+    debug: bool,
+    disable_ipv6: bool,
+    route_dur: std::time::Duration,
+) -> Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let Some(mut out_sock) = connect_resolved_outbound_and_write_initial(
+        outbound,
+        &rt_context,
+        debug,
+        disable_ipv6,
+        route_dur,
+        &initial_data,
+    )
+    .await?
+    else {
+        return Ok(());
+    };
+
+    let initial_bytes = initial_data.len() as u64;
+    drop(initial_data);
+
+    let mut stats_guard = TcpSessionStatsGuard::start(initial_bytes);
+
+    let copy_res = tokio::io::copy_bidirectional_with_sizes(
+        in_sock,
+        &mut out_sock,
+        TCP_RELAY_BUF_SIZE,
+        TCP_RELAY_BUF_SIZE,
+    )
+    .await;
+
+    match copy_res {
+        Ok((from_client, from_server)) => {
+            stats_guard.set_bytes(initial_bytes + from_client + from_server);
+            Ok(())
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Relay a generic async stream (such as a macOS `NEAppProxyTCPFlow` stream) to the
 /// routed outbound socket, flushing any sniffed `initial_data` first.
 pub async fn transfer_stream_with_initial_data<S>(
     in_sock: &mut S,
@@ -159,25 +279,21 @@ pub async fn transfer_stream_with_initial_data<S>(
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let Some(mut out_sock) =
-        connect_outbound_and_write_initial(&rt_context, &initial_data).await?
-    else {
-        return Ok(());
+    let (outbound, debug, disable_ipv6, route_dur) = {
+        let settings = get_settings().read().await;
+        let (outbound, dur) = settings.routetable.resolve_tcp_outbound(&rt_context)?;
+        (outbound, settings.debug, settings.disable_ipv6, dur)
     };
-
-    let initial_bytes = initial_data.len() as u64;
-    drop(initial_data);
-
-    TCP_STATS.session_start();
-
-    let bytes_transferred = match tokio::io::copy_bidirectional(in_sock, &mut out_sock).await {
-        Ok((from_client, from_server)) => from_client + from_server,
-        Err(_) => 0,
-    };
-
-    TCP_STATS.session_end(initial_bytes + bytes_transferred);
-
-    Ok(())
+    transfer_stream_with_outbound(
+        in_sock,
+        rt_context,
+        initial_data,
+        outbound,
+        debug,
+        disable_ipv6,
+        route_dur,
+    )
+    .await
 }
 
 /// Error type for bidirectional copy that includes bytes transferred before the error
@@ -313,29 +429,28 @@ pub fn geteuid() -> u32 {
 }
 
 #[cfg(unix)]
-pub async fn receive_signal() -> Result<()> {
-    use tokio::signal::unix::signal;
-    use tokio::signal::unix::SignalKind;
+pub async fn wait_for_shutdown_signal() {
+    use tokio::signal::unix::{signal, SignalKind};
 
-    let mut sigint = signal(SignalKind::interrupt())?;
-    let mut sigterm = signal(SignalKind::terminate())?;
-
-    let signal_name = tokio::select! {
-        _ = sigint.recv() => "SIGINT",
-        _ = sigterm.recv() => "SIGTERM",
-    };
-
-    tracing::error!("Received signal: {}", signal_name);
-
-    Err(anyhow!("Received signal: {}", signal_name))
+    match (signal(SignalKind::interrupt()), signal(SignalKind::terminate())) {
+        (Ok(mut sigint), Ok(mut sigterm)) => {
+            let signal_name = tokio::select! {
+                _ = sigint.recv() => "SIGINT",
+                _ = sigterm.recv() => "SIGTERM",
+            };
+            tracing::info!("Received {}, shutting down...", signal_name);
+        }
+        _ => {
+            let _ = tokio::signal::ctrl_c().await;
+            tracing::info!("Received Ctrl+C, shutting down...");
+        }
+    }
 }
 
 #[cfg(not(unix))]
-pub async fn receive_signal() -> Result<()> {
-    // On non-Unix platforms, just wait for Ctrl+C
-    tokio::signal::ctrl_c().await?;
-    tracing::error!("Received signal: CTRL_C");
-    Err(anyhow!("Received signal: CTRL_C"))
+pub async fn wait_for_shutdown_signal() {
+    let _ = tokio::signal::ctrl_c().await;
+    tracing::info!("Received Ctrl+C, shutting down...");
 }
 
 fn setup_tcp_keepalive(sock: &TcpStream) {
@@ -347,13 +462,6 @@ fn setup_tcp_keepalive(sock: &TcpStream) {
     let keepalive = keepalive.with_interval(std::time::Duration::from_secs(10));
     if let Err(e) = sock_ref.set_tcp_keepalive(&keepalive) {
         tracing::warn!("Failed to set TCP keepalive: {}", e);
-    }
-}
-
-pub fn to_target_addr(target_addr: fast_socks5::util::target_addr::TargetAddr) -> crate::rules::TargetAddr {
-    match target_addr {
-        fast_socks5::util::target_addr::TargetAddr::Ip(sock_addr) => crate::rules::TargetAddr::Ip(sock_addr),
-        fast_socks5::util::target_addr::TargetAddr::Domain(domain, port) => crate::rules::TargetAddr::Domain(domain, port, None),
     }
 }
 

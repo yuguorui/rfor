@@ -23,7 +23,7 @@ use std::process::{Command, Output, Stdio};
 
 use ipnet::{Ipv4Net, Ipv6Net};
 
-use crate::settings::BypassCidrs;
+use crate::settings::{BypassCidrs, PortSet};
 
 const ANCHOR_PARENT: &str = "rfor";
 
@@ -66,23 +66,6 @@ fn sanitize(value: &str) -> String {
 
 fn anchor_name(chain: &str, port: u16) -> String {
     format!("{ANCHOR_PARENT}/{}_{}", port, sanitize(chain))
-}
-
-fn validate_ports(ports: &str) -> Result<()> {
-    if ports.trim().is_empty() {
-        return Err(anyhow!(
-            "traffic-intercept.ports must not be empty in OpenBSD pf mode"
-        ));
-    }
-    if !ports
-        .chars()
-        .all(|c| c.is_ascii_digit() || matches!(c, ',' | ':'))
-    {
-        return Err(anyhow!(
-            "invalid traffic-intercept.ports value for pf: {ports}"
-        ));
-    }
-    Ok(())
 }
 
 fn local_addresses() -> Result<(Vec<String>, Vec<String>)> {
@@ -149,7 +132,7 @@ fn source_tables(ranges: &[Ipv6Net]) -> (Vec<String>, Vec<String>) {
 
 fn render_rules(
     tproxy_port: u16,
-    ports: &str,
+    ports: &PortSet,
     disable_ipv6: bool,
     udp_enable: bool,
     local_v4: &[String],
@@ -163,7 +146,11 @@ fn render_rules(
             "tproxy-listen port must not be 0 in OpenBSD pf mode"
         ));
     }
-    validate_ports(ports)?;
+    if ports.is_empty() {
+        return Err(anyhow!(
+            "traffic-intercept.ports must not be empty in OpenBSD pf mode"
+        ));
+    }
 
     let v4 = bypass_cidrs.merged_v4(RESERVED_V4, local_v4);
     let v6 = bypass_cidrs.merged_v6(RESERVED_V6, local_v6);
@@ -181,7 +168,7 @@ fn render_rules(
         writeln!(rules, "table <rfor_src6> {}", table(source_v6.to_vec()))?;
     }
 
-    let port_set = format!("{{ {ports} }}");
+    let port_set = format!("{{ {} }}", ports.to_colon_string());
     let families = if disable_ipv6 {
         vec![("inet", "127.0.0.1", "<rfor_np4>")]
     } else {
@@ -310,7 +297,7 @@ fn load_anchor(anchor: &str, rules: &str) -> Result<()> {
 /// Install the OpenBSD PF divert rules and scoped source-preservation table.
 pub async fn setup(
     tproxy_port: u16,
-    ports: &str,
+    ports: &PortSet,
     chain: &str,
     disable_ipv6: bool,
     udp_enable: bool,
@@ -386,12 +373,13 @@ mod tests {
         assert_eq!(src6, vec!["2001:db8::/32"]);
 
         let bypass = BypassCidrs {
-            v4: vec!["30.0.0.0/8".to_owned()],
-            v6: vec!["2001:db8:cafe::/48".to_owned()],
+            v4: vec!["30.0.0.0/8".parse().unwrap()],
+            v6: vec!["2001:db8:cafe::/48".parse().unwrap()],
         };
+        let ports = PortSet::parse("80,443,8080-8082").unwrap();
         let rules = render_rules(
             15080,
-            "80,443,8080:8082",
+            &ports,
             false,
             true,
             &["192.0.2.10/32".to_owned()],
@@ -412,9 +400,10 @@ mod tests {
 
     #[test]
     fn omits_disabled_options_and_validates_identifiers() {
+        let ports = PortSet::parse("80,443").unwrap();
         let v4_tcp_only = render_rules(
             15080,
-            "80,443",
+            &ports,
             true,
             false,
             &["192.0.2.10/32".to_owned()],
@@ -428,12 +417,23 @@ mod tests {
 
         assert_eq!(anchor_name("rfor-proxy", 15080), "rfor/15080_rforproxy");
         assert!(anchor_name(&"x".repeat(200), 65535).len() < 64);
-        assert!(validate_ports("80,443,8080:8082").is_ok());
-        assert!(validate_ports("80 }\npass all").is_err());
-        assert!(validate_ports("").is_err());
+        assert!(PortSet::parse("80,443,8080:8082").is_ok());
+        assert!(PortSet::parse("80 }\npass all").is_err());
+        assert!(render_rules(
+            15080,
+            &PortSet::empty(),
+            false,
+            true,
+            &[],
+            &[],
+            &[],
+            &[],
+            &BypassCidrs::default()
+        )
+        .is_err());
         assert!(render_rules(
             0,
-            "80,443",
+            &ports,
             false,
             true,
             &[],
