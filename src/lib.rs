@@ -9,6 +9,9 @@ pub mod stats;
 pub mod tproxy;
 pub mod utils;
 
+#[cfg(target_os = "macos")]
+pub mod ne_macos;
+
 use std::sync::{Arc, OnceLock};
 
 use anyhow::{anyhow, Result};
