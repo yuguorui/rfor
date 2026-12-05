@@ -84,7 +84,7 @@ jobs:
           path: rfor-*.tar.gz
 
   build-darwin:
-    name: Build darwin (aarch64 & x86_64)
+    name: Build macOS Universal rfor.app (.dmg)
     runs-on: macos-latest
 
     steps:
@@ -95,38 +95,45 @@ jobs:
         with:
           targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-      - name: Run unit tests
+      - name: Run unit & local SOCKS5 tests
         run: cargo test --no-fail-fast --target aarch64-apple-darwin
 
-      - name: Build release
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '12.0'
-          RUSTFLAGS: '-C force-frame-pointers=yes'
-        run: |
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
+      - name: Get version
+        id: version
+        run: echo "version=$(grep -E '^version' Cargo.toml | tr -d '"' | cut -d ' ' -f 3)" >> "$GITHUB_OUTPUT"
 
-      - name: Sign binaries
+      - name: Prepare signing & provisioning profiles
         id: sign
         shell: bash
         env:
           MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          MACOS_APP_PROFILE_BASE64: ${{ secrets.MACOS_APP_PROFILE_BASE64 }}
+          MACOS_EXT_PROFILE_BASE64: ${{ secrets.MACOS_EXT_PROFILE_BASE64 }}
         run: |
           set -euo pipefail
-          if [ -z "$MACOS_CERT_P12_BASE64" ] || [ -z "$MACOS_CERT_PASSWORD" ]; then
-            echo "macOS signing secrets not configured; skipping codesign."
+          if [ -z "$MACOS_CERT_P12_BASE64" ] || [ -z "$MACOS_CERT_PASSWORD" ] || [ -z "$MACOS_APP_PROFILE_BASE64" ] || [ -z "$MACOS_EXT_PROFILE_BASE64" ]; then
+            echo "::warning::macOS signing/provisioning secrets incomplete (need MACOS_CERT_P12_BASE64, MACOS_CERT_PASSWORD, MACOS_APP_PROFILE_BASE64, MACOS_EXT_PROFILE_BASE64); building unsigned Universal rfor.app."
             echo "signed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
+          TEAM_ID="${APPLE_TEAM_ID:-A5N6H2WBUU}"
+          APP_ID="yuguorui.RforApp"
+          EXT_ID="${APP_ID}.RforExtension"
+
           CERT_PATH="$RUNNER_TEMP/build-cert.p12"
           KEYCHAIN_PATH="$RUNNER_TEMP/rfor-signing.keychain-db"
+          APP_PROFILE_PATH="$RUNNER_TEMP/rfor-app.provisionprofile"
+          EXT_PROFILE_PATH="$RUNNER_TEMP/rfor-ext.provisionprofile"
           KEYCHAIN_PASSWORD=$(openssl rand -hex 24)
 
           printf '%s' "$MACOS_CERT_P12_BASE64" | tr -d '\n\r ' | base64 -d > "$CERT_PATH"
-          chmod 600 "$CERT_PATH"
+          printf '%s' "$MACOS_APP_PROFILE_BASE64" | tr -d '\n\r ' | base64 -d > "$APP_PROFILE_PATH"
+          printf '%s' "$MACOS_EXT_PROFILE_BASE64" | tr -d '\n\r ' | base64 -d > "$EXT_PROFILE_PATH"
+          chmod 600 "$CERT_PATH" "$APP_PROFILE_PATH" "$EXT_PROFILE_PATH"
 
           security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
@@ -148,20 +155,108 @@ jobs:
             exit 1
           fi
 
-          for target in aarch64-apple-darwin x86_64-apple-darwin; do
-            BIN_PATH="target/$target/release/rfor"
-            codesign --force --options runtime --timestamp \
-              --keychain "$KEYCHAIN_PATH" \
-              --sign "$SIGN_IDENTITY" \
-              "$BIN_PATH"
-            codesign --verify --strict --verbose=2 "$BIN_PATH"
-          done
-          echo "signed=true" >> "$GITHUB_OUTPUT"
+          validate_profile() {
+            local label="$1"
+            local profile_path="$2"
+            local expected_app_id="$3"
+            local req_install="$4"
+            local decoded
+            decoded="$(security cms -D -i "$profile_path")"
+            python3 -c '
+          import datetime, plistlib, sys
+          label, team_id, app_id, req_install = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4] == "1"
+          pl = plistlib.loads(sys.stdin.buffer.read())
+          now = datetime.datetime.now(datetime.timezone.utc)
+          exp = pl.get("ExpirationDate")
+          if not isinstance(exp, datetime.datetime):
+              sys.exit(f"ERROR: {label} profile missing ExpirationDate")
+          if exp.tzinfo is None:
+              exp = exp.replace(tzinfo=datetime.timezone.utc)
+          if exp <= now:
+              sys.exit(f"ERROR: {label} profile is expired ({exp.isoformat()})")
+          if pl.get("ProvisionsAllDevices") is not True:
+              sys.exit(f"ERROR: {label} profile is not a Developer ID (ProvisionsAllDevices=true) profile")
+          ents = pl.get("Entitlements") or {}
+          expected_id = f"{team_id}.{app_id}"
+          if ents.get("com.apple.application-identifier") != expected_id:
+              sys.exit(f"ERROR: {label} profile application-identifier mismatch (expected {expected_id})")
+          netext = ents.get("com.apple.developer.networking.networkextension") or []
+          if "app-proxy-provider-systemextension" not in netext:
+              sys.exit(f"ERROR: {label} profile missing app-proxy-provider-systemextension entitlement")
+          if req_install and ents.get("com.apple.developer.system-extension.install") is not True:
+              sys.exit(f"ERROR: {label} profile missing com.apple.developer.system-extension.install=true entitlement")
+          ' "$label" "$TEAM_ID" "$expected_app_id" "$req_install" <<<"$decoded"
+          }
 
-      - name: Notarize binaries
+          validate_profile "Host App" "$APP_PROFILE_PATH" "$APP_ID" "1"
+          validate_profile "System Extension" "$EXT_PROFILE_PATH" "$EXT_ID" "0"
+
+          {
+            echo "signed=true"
+            echo "team_id=$TEAM_ID"
+            echo "sign_identity=$SIGN_IDENTITY"
+            echo "keychain_path=$KEYCHAIN_PATH"
+            echo "app_profile=$APP_PROFILE_PATH"
+            echo "ext_profile=$EXT_PROFILE_PATH"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build Universal rfor.app
+        shell: bash
+        env:
+          RUSTFLAGS: '-C force-frame-pointers=yes'
+          RFOR_UNIVERSAL: '1'
+          RFOR_VERSION: ${{ steps.version.outputs.version }}
+          RFOR_BUILD_NUMBER: ${{ github.run_number }}
+          RFOR_LOCAL_DEV_SIGN: '0'
+          RFOR_TEAM_ID: ${{ steps.sign.outputs.team_id || 'A5N6H2WBUU' }}
+          RFOR_SIGN_IDENTITY: ${{ steps.sign.outputs.sign_identity }}
+          RFOR_SIGN_KEYCHAIN: ${{ steps.sign.outputs.keychain_path }}
+          RFOR_APP_PROFILE: ${{ steps.sign.outputs.app_profile }}
+          RFOR_EXT_PROFILE: ${{ steps.sign.outputs.ext_profile }}
+        run: |
+          set -euo pipefail
+          bash ./macos/RforProxy/build.sh target/macos-ne
+
+      - name: Package Universal DMG
+        id: dmg
+        shell: bash
+        env:
+          RFOR_VERSION: ${{ steps.version.outputs.version }}
+          SIGNED: ${{ steps.sign.outputs.signed }}
+          RFOR_SIGN_IDENTITY: ${{ steps.sign.outputs.sign_identity }}
+          RFOR_SIGN_KEYCHAIN: ${{ steps.sign.outputs.keychain_path }}
+        run: |
+          set -euo pipefail
+          DMG_NAME="rfor-${RFOR_VERSION}-macos-universal.dmg"
+          DMG_PATH="$PWD/$DMG_NAME"
+          DMG_STAGING="$RUNNER_TEMP/dmg-staging"
+
+          rm -rf "$DMG_STAGING" "$DMG_PATH"
+          mkdir -p "$DMG_STAGING"
+          cp -R target/macos-ne/rfor.app "$DMG_STAGING/rfor.app"
+          ln -s /Applications "$DMG_STAGING/Applications"
+
+          hdiutil create \
+            -volname "rfor" \
+            -srcfolder "$DMG_STAGING" \
+            -ov \
+            -format UDZO \
+            "$DMG_PATH" >/dev/null
+          rm -rf "$DMG_STAGING"
+
+          if [ "$SIGNED" = "true" ]; then
+            codesign --force --timestamp \
+              --keychain "$RFOR_SIGN_KEYCHAIN" \
+              --sign "$RFOR_SIGN_IDENTITY" \
+              "$DMG_PATH"
+          fi
+          echo "dmg_path=$DMG_PATH" >> "$GITHUB_OUTPUT"
+
+      - name: Notarize & staple DMG
         if: steps.sign.outputs.signed == 'true'
         shell: bash
         env:
+          DMG_PATH: ${{ steps.dmg.outputs.dmg_path }}
           APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
@@ -170,8 +265,6 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           set -euo pipefail
-          NOTARY_DIR="$RUNNER_TEMP/rfor-notarize"
-          ZIP_PATH="$RUNNER_TEMP/rfor-notarize.zip"
           RESULT_PATH="$RUNNER_TEMP/notary-result.json"
           KEY_PATH="$RUNNER_TEMP/AuthKey.p8"
 
@@ -183,17 +276,11 @@ jobs:
           elif [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
             AUTH_ARGS=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD")
           else
-            echo "Apple notarization credentials not configured; skipping notarization."
+            echo "::warning::Apple notarization credentials not configured; skipping notarization."
             exit 0
           fi
 
-          rm -rf "$NOTARY_DIR" "$ZIP_PATH"
-          mkdir -p "$NOTARY_DIR/aarch64" "$NOTARY_DIR/x86_64"
-          cp -a target/aarch64-apple-darwin/release/rfor "$NOTARY_DIR/aarch64/rfor"
-          cp -a target/x86_64-apple-darwin/release/rfor "$NOTARY_DIR/x86_64/rfor"
-          ditto -c -k "$NOTARY_DIR" "$ZIP_PATH"
-
-          xcrun notarytool submit "$ZIP_PATH" "${AUTH_ARGS[@]}" --wait --output-format json > "$RESULT_PATH"
+          xcrun notarytool submit "$DMG_PATH" "${AUTH_ARGS[@]}" --wait --output-format json > "$RESULT_PATH"
           cat "$RESULT_PATH"
 
           STATUS=$(python3 -c "import json, sys; print(json.load(open(sys.argv[1])).get('status', ''))" "$RESULT_PATH")
@@ -206,44 +293,15 @@ jobs:
             exit 1
           fi
 
-      - name: Download geoip.dat
-        run: curl -fsSL -o geoip.dat https://cdn.jsdelivr.net/gh/Loyalsoldier/v2ray-rules-dat@release/geoip.dat
+          xcrun stapler staple "$DMG_PATH"
+          xcrun stapler validate "$DMG_PATH"
+          spctl --assess --type open --context context:primary-signature -vv "$DMG_PATH"
 
-      - name: Download geosite.dat
-        run: curl -fsSL -o geosite.dat https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
-
-      - name: Get version
-        id: version
-        run: echo "version=$(grep -E '^version' Cargo.toml | tr -d '"' | cut -d ' ' -f 3)" >> "$GITHUB_OUTPUT"
-
-      - name: Package release
-        shell: bash
-        env:
-          COPYFILE_DISABLE: '1'
-        run: |
-          set -euo pipefail
-          for spec in aarch64:aarch64-apple-darwin x86_64:x86_64-apple-darwin; do
-            arch=${spec%%:*}
-            target=${spec#*:}
-            artifact_name=rfor-${{ steps.version.outputs.version }}-darwin-$arch
-            mkdir -p "$artifact_name"
-            cp -a geoip.dat geosite.dat "$artifact_name/"
-            cp -a conf/* "$artifact_name/"
-            cp -a "target/$target/release/rfor" "$artifact_name/"
-            tar czf "$artifact_name.tar.gz" "$artifact_name"
-          done
-
-      - name: Upload aarch64 artifact
+      - name: Upload macOS Universal DMG
         uses: actions/upload-artifact@v4
         with:
-          name: rfor-darwin-aarch64
-          path: rfor-*-darwin-aarch64.tar.gz
-
-      - name: Upload x86_64 artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: rfor-darwin-x86_64
-          path: rfor-*-darwin-x86_64.tar.gz
+          name: rfor-macos-universal
+          path: rfor-*-macos-universal.dmg
 
       - name: Clean up signing credentials
         if: always()
@@ -253,10 +311,11 @@ jobs:
             security delete-keychain "$RUNNER_TEMP/rfor-signing.keychain-db" || true
           fi
           rm -rf \
-            "$RUNNER_TEMP/rfor-notarize" \
+            "$RUNNER_TEMP/dmg-staging" \
             "$RUNNER_TEMP/build-cert.p12" \
+            "$RUNNER_TEMP/rfor-app.provisionprofile" \
+            "$RUNNER_TEMP/rfor-ext.provisionprofile" \
             "$RUNNER_TEMP/AuthKey.p8" \
-            "$RUNNER_TEMP/rfor-notarize.zip" \
             "$RUNNER_TEMP/notary-result.json"
 
   release:
@@ -274,4 +333,6 @@ jobs:
       - name: Release
         uses: softprops/action-gh-release@v2
         with:
-          files: artifacts/rfor-*.tar.gz
+          files: |
+            artifacts/rfor-*.tar.gz
+            artifacts/rfor-*.dmg

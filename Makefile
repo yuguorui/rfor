@@ -45,10 +45,16 @@ qemu-tests:
 
 docker-tests: qemu-tests
 
+macos-app:
+	./macos/RforProxy/build.sh
+
+macos-release:
+	./macos/RforProxy/release.sh
+
 macos-test:
 	cargo test --test integration macos_tart_integration -- --ignored --nocapture
 
 soak-test:
 	cargo test --test integration linux_qemu_soak -- --ignored --nocapture
 
-.PHONY: rfor clean release integration-test qemu-tests docker-tests macos-test soak-test
+.PHONY: rfor clean release integration-test qemu-tests docker-tests macos-app macos-release macos-test soak-test
