@@ -42,6 +42,138 @@ fn setup_sockopt_int(fd: i32, level: i32, option: i32, value: i32) -> std::io::R
     }
 }
 
+fn setup_raw_bindany(fd: i32, is_v4: bool) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if is_v4 {
+            setup_sockopt_int(fd, nix::libc::SOL_IP, nix::libc::IP_TRANSPARENT, 1)
+        } else {
+            setup_sockopt_int(fd, nix::libc::SOL_IPV6, nix::libc::IPV6_TRANSPARENT, 1)
+        }
+    }
+    #[cfg(target_os = "openbsd")]
+    {
+        let _ = is_v4;
+        setup_sockopt_int(fd, nix::libc::SOL_SOCKET, nix::libc::SO_BINDANY, 1)
+    }
+    #[cfg(target_os = "freebsd")]
+    {
+        if is_v4 {
+            setup_sockopt_int(fd, nix::libc::IPPROTO_IP, nix::libc::IP_BINDANY, 1)
+        } else {
+            setup_sockopt_int(fd, nix::libc::IPPROTO_IPV6, nix::libc::IPV6_BINDANY, 1)
+        }
+    }
+}
+
+/// Relay an upstream UDP `ECONNREFUSED` back to the LAN client as a spoofed-source
+/// ICMPv4 (Type 3 Code 3) or ICMPv6 (Type 1 Code 4) Port Unreachable packet so
+/// QUIC/UDP clients fail fast instead of waiting for handshake timeout.
+async fn send_icmp_port_unreachable(
+    source_sockaddr: std::net::SocketAddr,
+    target_sockaddr: std::net::SocketAddr,
+    orig_payload: &[u8],
+) {
+    use nix::libc;
+    use std::net::{IpAddr, SocketAddr};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let client = unmap_ipv4_mapped(source_sockaddr);
+    let server = unmap_ipv4_mapped(target_sockaddr);
+
+    let (domain, proto, is_v4, icmp_pkt) = match (client, server) {
+        (SocketAddr::V4(c4), SocketAddr::V4(s4)) => (
+            libc::AF_INET,
+            libc::IPPROTO_ICMP,
+            true,
+            common::build_icmp_port_unreachable_v4(c4, s4, orig_payload),
+        ),
+        (SocketAddr::V6(c6), SocketAddr::V6(s6)) => (
+            libc::AF_INET6,
+            libc::IPPROTO_ICMPV6,
+            false,
+            common::build_icmp_port_unreachable_v6(c6, s6, orig_payload),
+        ),
+        _ => return,
+    };
+
+    let owned_fd = unsafe {
+        let fd = libc::socket(
+            domain,
+            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            proto,
+        );
+        if fd < 0 {
+            debug!(
+                "failed to open raw ICMP socket for port unreachable ({} -> {}): {}",
+                server,
+                client,
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        OwnedFd::from_raw_fd(fd)
+    };
+    let raw_fd = owned_fd.as_raw_fd();
+
+    if let Err(err) = setup_raw_bindany(raw_fd, is_v4) {
+        debug!("failed to set bindany on raw ICMP socket: {}", err);
+        return;
+    }
+    if let Err(err) =
+        crate::rules::prepare_socket_bypass_mangle_for_addr(raw_fd, Some(client.ip())).await
+    {
+        debug!("failed to mark raw ICMP socket: {}", err);
+        return;
+    }
+
+    let bind_addr = socket2::SockAddr::from(SocketAddr::new(server.ip(), 0));
+    let dst_addr = socket2::SockAddr::from(SocketAddr::new(
+        match client.ip() {
+            IpAddr::V4(ip) => IpAddr::V4(ip),
+            IpAddr::V6(ip) => IpAddr::V6(ip),
+        },
+        0,
+    ));
+
+    let rc = unsafe {
+        if libc::bind(
+            raw_fd,
+            bind_addr.as_ptr() as *const libc::sockaddr,
+            bind_addr.len(),
+        ) < 0
+        {
+            debug!(
+                "failed to bind raw ICMP socket to {}: {}",
+                server.ip(),
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        libc::sendto(
+            raw_fd,
+            icmp_pkt.as_ptr() as *const libc::c_void,
+            icmp_pkt.len(),
+            0,
+            dst_addr.as_ptr() as *const libc::sockaddr,
+            dst_addr.len(),
+        )
+    };
+    if rc < 0 {
+        debug!(
+            "failed to send ICMP port unreachable {} -> {}: {}",
+            server,
+            client,
+            std::io::Error::last_os_error()
+        );
+    } else {
+        debug!(
+            "sent ICMP port unreachable {} -> {} ({} bytes)",
+            server, client, rc
+        );
+    }
+}
+
 fn setup_iptransparent_opts(sock: &SockRef) -> std::io::Result<()> {
     use std::os::unix::io::AsRawFd;
     let fd = sock.as_raw_fd();
@@ -885,11 +1017,25 @@ async fn relay_udp_packet(
         dst_addr.clone()
     };
 
+    // Keep a small sample of the latest client UDP payload so we can quote it in
+    // an ICMP/ICMPv6 Port Unreachable reply if the upstream peer rejects with ECONNREFUSED.
+    let mut last_client_payload: Vec<u8> = buffered_packets
+        .last()
+        .map(|p| p[..p.len().min(64)].to_vec())
+        .unwrap_or_default();
+
     // Send all buffered packets (including the initial packet)
     for packet in &buffered_packets {
-        target_socket
+        if let Err(e) = target_socket
             .send_to(packet, send_target.clone())
-            .await?;
+            .await
+        {
+            if is_udp_peer_closed(&e) {
+                send_icmp_port_unreachable(source_sockaddr, target_sockaddr, packet).await;
+                return Ok(());
+            }
+            return Err(e.into());
+        }
 
         // Track packet bytes
         UDP_STATS.add_bytes(packet.len() as u64);
@@ -923,11 +1069,26 @@ async fn relay_udp_packet(
             // Handle packets forwarded from other tasks via channel
             Some(packet) = packet_rx.recv() => {
                 sleep.as_mut().set(tokio::time::sleep(timeout));
+                last_client_payload.clear();
+                last_client_payload.extend_from_slice(&packet[..packet.len().min(64)]);
                 match target_socket.send_to(&packet, send_target.clone()).await {
                     Ok(_) => {
                         UDP_STATS.add_bytes(packet.len() as u64);
                         debug!("udp relay (forwarded): {:?} -> {} with bytes {}",
                                source_sockaddr, &dst_addr, packet.len());
+                    }
+                    Err(e) if is_udp_peer_closed(&e) => {
+                        debug!(
+                            "udp target {:?} refused forwarded packet (ECONNREFUSED), relaying ICMP port unreachable",
+                            target_sockaddr
+                        );
+                        send_icmp_port_unreachable(
+                            source_sockaddr,
+                            target_sockaddr,
+                            &last_client_payload,
+                        )
+                        .await;
+                        break;
                     }
                     Err(e) => {
                         error!("Failed to send forwarded udp packet to target: {}", e);
@@ -945,10 +1106,25 @@ async fn relay_udp_packet(
                     }
                     Ok(size) => {
                         sleep.as_mut().set(tokio::time::sleep(timeout));
+                        last_client_payload.clear();
+                        last_client_payload.extend_from_slice(&src_buffer[..size.min(64)]);
                         match target_socket.send_to(&src_buffer[..size], send_target.clone()).await {
                             Ok(_) => {
                                 UDP_STATS.add_bytes(size as u64);
                                 debug!("udp relay: {:?} -> {} with bytes {}", source_sockaddr, &dst_addr, size);
+                            }
+                            Err(e) if is_udp_peer_closed(&e) => {
+                                debug!(
+                                    "udp target {:?} refused packet (ECONNREFUSED), relaying ICMP port unreachable",
+                                    target_sockaddr
+                                );
+                                send_icmp_port_unreachable(
+                                    source_sockaddr,
+                                    target_sockaddr,
+                                    &last_client_payload,
+                                )
+                                .await;
+                                break;
                             }
                             Err(e) => {
                                 error!("Failed to send udp packet to target: {}", e);
@@ -1083,6 +1259,19 @@ async fn relay_udp_packet(
                                 break;
                             }
                         }
+                    }
+                    Err(e) if is_udp_peer_closed(&e) => {
+                        debug!(
+                            "udp target {:?} refused packet (ECONNREFUSED), relaying ICMP port unreachable",
+                            target_sockaddr
+                        );
+                        send_icmp_port_unreachable(
+                            source_sockaddr,
+                            target_sockaddr,
+                            &last_client_payload,
+                        )
+                        .await;
+                        break;
                     }
                     Err(e) => {
                         error!("Failed to receive udp packet from target: {}", e);

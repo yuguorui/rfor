@@ -5,7 +5,7 @@ use anyhow::Result;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
 use once_cell::sync::Lazy;
-use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncRead;
@@ -52,6 +52,102 @@ pub(crate) fn canonical_ipv6(ip: IpAddr) -> Ipv6Addr {
 /// Treat `ECONNREFUSED` on a connected UDP reply socket as normal peer close.
 pub(crate) fn is_udp_peer_closed(err: &std::io::Error) -> bool {
     err.kind() == std::io::ErrorKind::ConnectionRefused
+}
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const ICMP_QUOTED_PAYLOAD_MAX: usize = 64;
+
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut chunks = data.chunks_exact(2);
+    for pair in &mut chunks {
+        sum += u16::from_be_bytes([pair[0], pair[1]]) as u32;
+    }
+    if let Some(&rem) = chunks.remainder().first() {
+        sum += (rem as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Build an RFC 792 ICMPv4 Destination Unreachable / Port Unreachable (Type 3, Code 3)
+/// payload quoting the client's original IPv4 + UDP header and up to 64 payload bytes.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn build_icmp_port_unreachable_v4(
+    client: SocketAddrV4,
+    server: SocketAddrV4,
+    orig_payload: &[u8],
+) -> Vec<u8> {
+    let quoted = &orig_payload[..orig_payload.len().min(ICMP_QUOTED_PAYLOAD_MAX)];
+    let orig_udp_len = (8usize + orig_payload.len()).min(u16::MAX as usize) as u16;
+    let orig_ip_len = (20usize + orig_udp_len as usize).min(u16::MAX as usize) as u16;
+
+    let mut pkt = Vec::with_capacity(8 + 20 + 8 + quoted.len());
+    // ICMPv4 header: type=3 (Dest Unreach), code=3 (Port Unreach), checksum=0, unused=0
+    pkt.extend_from_slice(&[3, 3, 0, 0, 0, 0, 0, 0]);
+
+    // Quoted inner IPv4 header (client -> server, proto=UDP)
+    let ip_start = pkt.len();
+    pkt.push(0x45); // Version 4, IHL 5
+    pkt.push(0); // DSCP/ECN
+    pkt.extend_from_slice(&orig_ip_len.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0]); // Identification
+    pkt.extend_from_slice(&[0x40, 0x00]); // Flags=DF, Frag offset=0
+    pkt.push(64); // TTL
+    pkt.push(17); // Protocol = UDP
+    pkt.extend_from_slice(&[0, 0]); // Header checksum placeholder
+    pkt.extend_from_slice(&client.ip().octets());
+    pkt.extend_from_slice(&server.ip().octets());
+    let ip_cksum = internet_checksum(&pkt[ip_start..ip_start + 20]);
+    pkt[ip_start + 10..ip_start + 12].copy_from_slice(&ip_cksum.to_be_bytes());
+
+    // Quoted inner UDP header
+    pkt.extend_from_slice(&client.port().to_be_bytes());
+    pkt.extend_from_slice(&server.port().to_be_bytes());
+    pkt.extend_from_slice(&orig_udp_len.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0]); // UDP checksum (optional for IPv4)
+    pkt.extend_from_slice(quoted);
+
+    let icmp_cksum = internet_checksum(&pkt);
+    pkt[2..4].copy_from_slice(&icmp_cksum.to_be_bytes());
+    pkt
+}
+
+/// Build an RFC 4443 ICMPv6 Destination Unreachable / Port Unreachable (Type 1, Code 4)
+/// payload quoting the client's original IPv6 + UDP header and up to 64 payload bytes.
+/// The outer ICMPv6 checksum field is left zero because `IPPROTO_ICMPV6` raw sockets
+/// compute and fill it in the kernel (RFC 3542).
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+pub(crate) fn build_icmp_port_unreachable_v6(
+    client: SocketAddrV6,
+    server: SocketAddrV6,
+    orig_payload: &[u8],
+) -> Vec<u8> {
+    let quoted = &orig_payload[..orig_payload.len().min(ICMP_QUOTED_PAYLOAD_MAX)];
+    let orig_udp_len = (8usize + orig_payload.len()).min(u16::MAX as usize) as u16;
+
+    let mut pkt = Vec::with_capacity(8 + 40 + 8 + quoted.len());
+    // ICMPv6 header: type=1 (Dest Unreach), code=4 (Port Unreach), checksum=0 (kernel-filled), unused=0
+    pkt.extend_from_slice(&[1, 4, 0, 0, 0, 0, 0, 0]);
+
+    // Quoted inner IPv6 header (client -> server, Next Header = UDP)
+    pkt.extend_from_slice(&[0x60, 0, 0, 0]); // Version 6
+    pkt.extend_from_slice(&orig_udp_len.to_be_bytes());
+    pkt.push(17); // Next Header = UDP
+    pkt.push(64); // Hop Limit
+    pkt.extend_from_slice(&client.ip().octets());
+    pkt.extend_from_slice(&server.ip().octets());
+
+    // Quoted inner UDP header
+    pkt.extend_from_slice(&client.port().to_be_bytes());
+    pkt.extend_from_slice(&server.port().to_be_bytes());
+    pkt.extend_from_slice(&orig_udp_len.to_be_bytes());
+    pkt.extend_from_slice(&[0, 0]);
+    pkt.extend_from_slice(quoted);
+    pkt
 }
 
 #[cfg(unix)]
@@ -905,5 +1001,36 @@ mod tests {
         assert!(build_dns_drop_reply(false, Some(SniffedProtocol::Dns), &dns_pkt).is_none());
         assert!(build_dns_drop_reply(true, None, &dns_pkt).is_none());
         assert!(build_dns_drop_reply(true, Some(SniffedProtocol::QuicV1), &dns_pkt).is_none());
+    }
+
+    #[test]
+    fn icmp_port_unreachable_builders_encode_headers_and_checksums() {
+        let c4: SocketAddrV4 = "192.168.51.235:54321".parse().unwrap();
+        let s4: SocketAddrV4 = "198.51.100.10:443".parse().unwrap();
+        let payload = vec![0xab; 1200];
+        let v4 = build_icmp_port_unreachable_v4(c4, s4, &payload);
+        assert_eq!(v4[0], 3); // Dest Unreachable
+        assert_eq!(v4[1], 3); // Port Unreachable
+        assert_eq!(v4.len(), 8 + 20 + 8 + ICMP_QUOTED_PAYLOAD_MAX);
+        // Checksum over entire ICMPv4 packet verifies to 0
+        assert_eq!(internet_checksum(&v4), 0);
+        // Quoted IPv4 header checksum verifies to 0
+        assert_eq!(internet_checksum(&v4[8..28]), 0);
+        assert_eq!(&v4[20..24], &c4.ip().octets());
+        assert_eq!(&v4[24..28], &s4.ip().octets());
+        assert_eq!(&v4[28..30], &c4.port().to_be_bytes());
+        assert_eq!(&v4[30..32], &s4.port().to_be_bytes());
+
+        let c6: SocketAddrV6 = "[2408:8240:214:e9f0::1234]:54321".parse().unwrap();
+        let s6: SocketAddrV6 = "[2408:874c:1ff:10:5e::3]:443".parse().unwrap();
+        let v6 = build_icmp_port_unreachable_v6(c6, s6, &payload);
+        assert_eq!(v6[0], 1); // Dest Unreachable
+        assert_eq!(v6[1], 4); // Port Unreachable
+        assert_eq!(v6.len(), 8 + 40 + 8 + ICMP_QUOTED_PAYLOAD_MAX);
+        assert_eq!(v6[14], 17); // Next Header = UDP
+        assert_eq!(&v6[16..32], &c6.ip().octets());
+        assert_eq!(&v6[32..48], &s6.ip().octets());
+        assert_eq!(&v6[48..50], &c6.port().to_be_bytes());
+        assert_eq!(&v6[50..52], &s6.port().to_be_bytes());
     }
 }
