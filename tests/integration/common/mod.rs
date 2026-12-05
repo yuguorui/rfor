@@ -1008,5 +1008,3 @@ pub use docker::{ensure_docker_available, try_extract_ghcr_file, TestContainer};
 pub use host_support::*;
 #[cfg(all(any(target_os = "macos", target_os = "linux"), not(target_env = "musl")))]
 pub use ssh::ensure_ed25519_key;
-#[cfg(target_os = "macos")]
-pub use ssh::{host_scp_to, host_ssh, host_ssh_inherit, host_ssh_ok, wait_host_ssh};

@@ -6,7 +6,7 @@ All end-to-end integration tests live inside a single Cargo integration test tar
 - **`linux`**: Linux `TPROXY` + `REDIRECT` local & forwarded suites and `/proc` RSS/FD/socket soak (`Docker + QEMU`).
 - **`freebsd`**: FreeBSD 15.1 `ipfw` local & forwarded suites (`Docker + QEMU`).
 - **`openbsd`**: OpenBSD 8.0 `pf` `divert-to` & `divert-reply` `bind_range` stress suites (`Docker + QEMU`).
-- **`macos`**: Apple Silicon macOS `utun` + PF `route-to` local & forwarded suites (`tart`).
+- **`macos`**: macOS `NETransparentProxyProvider` System Extension Tart VM E2E covering TCP 443 TLS SNI, UDP 53 DNS (`NXDOMAIN` / `DIRECT` / `SOCKS5 UDP ASSOCIATE`), UDP 443 QUIC v1/v2 Initial SNI (`DIRECT` / `SOCKS5 UDP ASSOCIATE` / `DROP`), `flow.isBound`, and hot reload (`make macos-test`).
 - **`qemu_all_suites`**: Warms caches sequentially and executes `linux`, `freebsd`, and `openbsd` QEMU suites in parallel (`make qemu-tests`).
 
 ## Commands
@@ -23,6 +23,6 @@ cargo test --test integration openbsd_qemu_integration -- --ignored --nocapture
 # Linux /proc RSS/FD/socket soak
 cargo test --test integration linux_qemu_soak -- --ignored --nocapture
 
-# macOS Tart integration (Apple Silicon)
-cargo test --test integration macos_tart_integration -- --ignored --nocapture
+# macOS System Extension Tart VM E2E (Apple Silicon)
+make macos-test
 ```

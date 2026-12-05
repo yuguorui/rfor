@@ -256,8 +256,7 @@ pub fn run_forwarded_client_phase(phase: &str, endpoints: &OriginEndpoints) -> R
 
 /// Shared gateway log assertions after `run_forwarded_client_phase("main", endpoints)`.
 ///
-/// Works identically across Unix `TPROXY` (`[::ffff:x.x.x.x]:port` or `x.x.x.x:port`)
-/// and macOS `utun` (`x.x.x.x:port`).
+/// Works identically across Unix `TPROXY` / `ipfw` / `pf` (`[::ffff:x.x.x.x]:port` or `x.x.x.x:port`).
 pub fn assert_forwarded_gateway_logs(
     os_name: &str,
     client_v4: &str,

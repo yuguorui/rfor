@@ -3,13 +3,14 @@
 //! - Linux `TPROXY` + `REDIRECT` Docker + QEMU integration & soak (`linux`)
 //! - FreeBSD 15.1 `ipfw` Docker + QEMU integration (`freebsd`)
 //! - OpenBSD 8.0 `pf` (`divert-to` / `divert-reply` `bind_range`) Docker + QEMU integration (`openbsd`)
-//! - Apple Silicon macOS `utun` + PF `tart` integration (`macos`)
+//! - macOS `NETransparentProxyProvider` System Extension Tart VM E2E (`macos`)
 //! - Parallel multi-OS QEMU orchestrator (`qemu_all_suites`)
 
 mod common;
 mod freebsd;
 mod linux;
 mod local_socks5;
+#[cfg(target_os = "macos")]
 mod macos;
 mod openbsd;
 

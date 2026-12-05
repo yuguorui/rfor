@@ -132,8 +132,8 @@ pub fn assert_server_first_tcp(primary_ip: &str) -> Result<()> {
     Ok(())
 }
 
-/// Shared end-to-end `local-traffic: true` test suite used across Linux (`tproxy`),
-/// FreeBSD (`ipfw`), and macOS (`utun`).
+/// Shared end-to-end `local-traffic: true` test suite used across Linux (`tproxy`)
+/// and FreeBSD (`ipfw`).
 ///
 /// Returns the running loopback `SOCKS5` upstream `RforProcess` so callers with
 /// platform-specific follow-up checks can reuse it before stopping it.
