@@ -1564,7 +1564,11 @@ mod tests {
         let raw_fd = std_sock.as_raw_fd();
         let listener = tokio::net::UdpSocket::from_std(std_sock).unwrap();
 
-        let handle = tokio::spawn(super::udp_socket_loop(listener, dst, 16));
+        let handle = tokio::spawn(super::udp_socket_loop(
+            listener,
+            dst,
+            crate::settings::SessionLimit::from_raw(16),
+        ));
         let sender = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
         // Send 0-byte UDP datagrams, >64-packet flood, and direct datagrams missing ORIGDSTADDR cmsg.

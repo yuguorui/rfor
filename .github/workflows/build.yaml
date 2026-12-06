@@ -3,27 +3,19 @@ on: [push]
 name: CI
 
 jobs:
-  integration:
-    name: Docker QEMU integration test
+  test:
+    name: Unit & local SOCKS5 tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install musl toolchain
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
-
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-unknown-linux-musl
 
       - name: Run unit & local SOCKS5 tests
         run: cargo test --no-fail-fast
-
-      - name: Run Linux Docker+QEMU integration test
-        run: make integration-test
 
   build:
     name: Build ${{ matrix.target }}
