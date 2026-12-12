@@ -269,9 +269,11 @@ async fn relay_udp_packet(
 
     let timeout = common::udp_session_timeout(sniffed_proto, udp_timeout);
     let peer_idle_timeout = fullcone_socket_timeout.as_duration();
-    let sleep = tokio::time::sleep(timeout);
+    let mut last_active = tokio::time::Instant::now();
+    let sleep = tokio::time::sleep_until(last_active + timeout);
     tokio::pin!(sleep);
 
+    const UDP_BURST_BATCH: usize = 32;
     let mut fullcone_peers = HashMap::<SocketAddr, Instant>::new();
     let mut rate_limiter = common::FullconeRateLimiter::new(fullcone_rate_limit);
     let mut dst_buffer = vec![0u8; 0x10000];
@@ -279,17 +281,37 @@ async fn relay_udp_packet(
     loop {
         tokio::select! {
             maybe_packet = packet_rx.recv() => {
-                let Some(packet) = maybe_packet else { break };
-                sleep.as_mut().set(tokio::time::sleep(timeout));
-                match target_socket.send_to(&packet, &send_target).await {
-                    Ok(_) => {
-                        UDP_STATS.add_bytes(packet.len() as u64);
-                        debug!("NE udp relay: {:?} -> {} ({} bytes)", source_sockaddr, &dst_addr, packet.len());
+                let Some(first_pkt) = maybe_packet else { break };
+                let mut batch_bytes = 0u64;
+                let mut closed = false;
+                let mut next_pkt = Some(first_pkt);
+                for i in 0..UDP_BURST_BATCH {
+                    let packet = if i == 0 {
+                        next_pkt.take().unwrap()
+                    } else {
+                        match packet_rx.try_recv() {
+                            Ok(p) => p,
+                            Err(_) => break,
+                        }
+                    };
+                    match target_socket.send_to(&packet, &send_target).await {
+                        Ok(_) => {
+                            batch_bytes += packet.len() as u64;
+                            debug!("NE udp relay: {:?} -> {} ({} bytes)", source_sockaddr, &dst_addr, packet.len());
+                        }
+                        Err(e) => {
+                            error!("NE failed to send udp packet to target: {}", e);
+                            closed = true;
+                            break;
+                        }
                     }
-                    Err(e) => {
-                        error!("NE failed to send udp packet to target: {}", e);
-                        break;
-                    }
+                }
+                if batch_bytes > 0 {
+                    UDP_STATS.add_bytes(batch_bytes);
+                    last_active = tokio::time::Instant::now();
+                }
+                if closed {
+                    break;
                 }
             }
             val = target_socket.recv_from(&mut dst_buffer) => {
@@ -346,7 +368,7 @@ async fn relay_udp_packet(
                             continue;
                         };
 
-                        sleep.as_mut().set(tokio::time::sleep(timeout));
+                        last_active = tokio::time::Instant::now();
                         UDP_STATS.add_bytes(size as u64);
                         match reply_tx.try_send((
                             payload.to_vec(),
@@ -369,15 +391,21 @@ async fn relay_udp_packet(
                     }
                 }
             }
-            _ = &mut sleep => break,
+            _ = &mut sleep => {
+                let deadline = last_active + timeout;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                sleep.as_mut().reset(deadline);
+            }
         }
     }
 
     Ok(())
 }
 
-const UDP_SESSION_CHANNEL_CAP: usize = 64;
-const UDP_REPLY_CHANNEL_CAP: usize = 256;
+const UDP_SESSION_CHANNEL_CAP: usize = 512;
+const UDP_REPLY_CHANNEL_CAP: usize = 1024;
 const MAX_RECENT_FLOWS_PER_APP: usize = 200;
 const MAX_TRACKED_APPS: usize = 256;
 const MAX_SNAPSHOT_RECENT_FLOWS: usize = 1000;
@@ -2379,7 +2407,7 @@ pub fn udp_open(
         return Err(anyhow!("rfor NE engine not started"));
     }
 
-    let app_key = identity.app_key.clone();
+    let app_key = ensure_app_entry_exists(&identity);
     let handle = UdpFlowHandle(NEXT_HANDLE.fetch_add(1, Ordering::Relaxed));
     let (reply_tx, mut reply_rx) = mpsc::channel::<UdpReplyMsg>(UDP_REPLY_CHANNEL_CAP);
     let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
@@ -2402,6 +2430,8 @@ pub fn udp_open(
 
     let send_ctx = SendCtx(ctx);
     rt().handle().spawn(async move {
+        let mut batch: Vec<UdpReplyMsg> = Vec::with_capacity(64);
+        let mut ip_cache: HashMap<IpAddr, CString> = HashMap::new();
         loop {
             if *cancel_rx.borrow() {
                 break;
@@ -2422,35 +2452,39 @@ pub fn udp_open(
             };
 
             let sent_batch = {
-                let mut batch = Vec::with_capacity(1);
+                batch.clear();
                 batch.push(first);
                 while let Ok(msg) = reply_rx.try_recv() {
                     batch.push(msg);
                 }
 
-                let mut ip_cstrings = Vec::with_capacity(batch.len());
-                let mut c_items = Vec::with_capacity(batch.len());
+                // Bound IP string cache size in case of full-cone flows with many peers.
+                if ip_cache.len() > 256 {
+                    ip_cache.clear();
+                }
+
                 let mut total_rx_bytes = 0u64;
                 for (payload, remote_src, _local_dst) in &batch {
                     total_rx_bytes = total_rx_bytes.saturating_add(payload.len() as u64);
-                    if let Ok(ip_c) = CString::new(remote_src.ip().to_string()) {
-                        ip_cstrings.push(ip_c);
-                    } else {
-                        ip_cstrings.push(CString::default());
+                    let ip = remote_src.ip();
+                    if !ip_cache.contains_key(&ip) {
+                        let ip_c = CString::new(ip.to_string()).unwrap_or_default();
+                        ip_cache.insert(ip, ip_c);
                     }
                 }
                 add_app_bytes(&app_key, 0, total_rx_bytes);
 
-                for ((payload, remote_src, _local_dst), ip_c) in
-                    batch.iter().zip(ip_cstrings.iter())
-                {
-                    if !ip_c.as_bytes().is_empty() && !payload.is_empty() {
-                        c_items.push(UdpDatagramC {
-                            data: payload.as_ptr(),
-                            len: payload.len(),
-                            remote_ip: ip_c.as_ptr(),
-                            remote_port: remote_src.port(),
-                        });
+                let mut c_items: Vec<UdpDatagramC> = Vec::with_capacity(batch.len());
+                for (payload, remote_src, _local_dst) in &batch {
+                    if let Some(ip_c) = ip_cache.get(&remote_src.ip()) {
+                        if !ip_c.as_bytes().is_empty() && !payload.is_empty() {
+                            c_items.push(UdpDatagramC {
+                                data: payload.as_ptr(),
+                                len: payload.len(),
+                                remote_ip: ip_c.as_ptr(),
+                                remote_port: remote_src.port(),
+                            });
+                        }
                     }
                 }
 
@@ -2565,9 +2599,15 @@ async fn relay_direct_udp_bypass(
         "[::]:0"
     };
     let sock = UdpSocket::bind(bind_addr).await?;
+    crate::utils::tune_udp_socket_buffers(
+        &socket2::SockRef::from(&sock),
+        crate::utils::UDP_SESSION_SOCKBUF_BYTES,
+    );
     sock.connect(dst_addr).await?;
+    const UDP_BURST_BATCH: usize = 32;
     let mut buf = vec![0u8; 0x10000];
-    let sleep = tokio::time::sleep(timeout);
+    let mut last_active = tokio::time::Instant::now();
+    let sleep = tokio::time::sleep_until(last_active + timeout);
     tokio::pin!(sleep);
 
     loop {
@@ -2581,15 +2621,26 @@ async fn relay_direct_udp_bypass(
                 }
             }
             maybe_pkt = packet_rx.recv() => {
-                let Some(pkt) = maybe_pkt else { break };
-                sleep.as_mut().set(tokio::time::sleep(timeout));
-                sock.send(&pkt).await?;
+                let Some(first_pkt) = maybe_pkt else { break };
+                let mut next_pkt = Some(first_pkt);
+                for i in 0..UDP_BURST_BATCH {
+                    let pkt = if i == 0 {
+                        next_pkt.take().unwrap()
+                    } else {
+                        match packet_rx.try_recv() {
+                            Ok(p) => p,
+                            Err(_) => break,
+                        }
+                    };
+                    crate::rules::fast_udp_send(&sock, &pkt).await?;
+                }
+                last_active = tokio::time::Instant::now();
             }
             res = common::recv_udp_connected(&sock, &mut buf) => {
                 match res {
                     Ok(0) => break,
                     Ok(n) => {
-                        sleep.as_mut().set(tokio::time::sleep(timeout));
+                        last_active = tokio::time::Instant::now();
                         match reply_tx.try_send((buf[..n].to_vec(), dst_addr, src_addr)) {
                             Ok(()) => {}
                             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -2602,7 +2653,13 @@ async fn relay_direct_udp_bypass(
                     Err(e) => return Err(e.into()),
                 }
             }
-            _ = &mut sleep => break,
+            _ = &mut sleep => {
+                let deadline = last_active + timeout;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                sleep.as_mut().reset(deadline);
+            }
         }
     }
     Ok(())
@@ -2636,8 +2693,6 @@ pub fn udp_send(handle: UdpFlowHandle, dst_addr: SocketAddr, data: &[u8]) -> Res
         );
         return Ok(());
     };
-    // Ensure app entry exists synchronously before counting burst TX bytes.
-    ensure_app_entry_exists(&entry.identity);
     add_app_bytes(&entry.identity.app_key, data.len() as u64, 0);
 
     if tx.try_send(payload).is_err() {
