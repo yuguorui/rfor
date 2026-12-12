@@ -22,6 +22,43 @@ pub fn vec_to_array<T, const N: usize>(v: Vec<T>) -> Option<[T; N]> {
     v.try_into().ok()
 }
 
+/// Default per-session UDP socket buffer target (1 MiB) to absorb QUIC/UDP bursts
+/// without kernel receive/send queue drops.
+pub const UDP_SESSION_SOCKBUF_BYTES: usize = 1024 * 1024;
+
+/// Larger UDP socket buffer target (2 MiB) for shared transparent UDP listeners.
+pub const UDP_LISTENER_SOCKBUF_BYTES: usize = 2 * 1024 * 1024;
+
+/// Best-effort raise `SO_RCVBUF` and `SO_SNDBUF` on a UDP socket up to `target_bytes`,
+/// stepping down gracefully if the OS limit (`kern.ipc.maxsockbuf` / `rmem_max`) rejects
+/// larger values. Never shrinks a buffer that is already larger than `target_bytes`.
+pub fn tune_udp_socket_buffers(sock: &socket2::SockRef<'_>, target_bytes: usize) {
+    let candidates = [
+        target_bytes,
+        target_bytes / 2,
+        512 * 1024,
+        256 * 1024,
+    ];
+    let cur_rcv = sock.recv_buffer_size().unwrap_or(0);
+    for &size in &candidates {
+        if size <= cur_rcv {
+            break;
+        }
+        if sock.set_recv_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+    let cur_snd = sock.send_buffer_size().unwrap_or(0);
+    for &size in &candidates {
+        if size <= cur_snd {
+            break;
+        }
+        if sock.set_send_buffer_size(size).is_ok() {
+            break;
+        }
+    }
+}
+
 pub trait ToV6Net {
     fn to_ipv6_net(&self) -> Result<Ipv6Net, PrefixLenError>;
 }
