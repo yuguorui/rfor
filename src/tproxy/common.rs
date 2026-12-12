@@ -193,19 +193,24 @@ fn parse_raw_sockaddr_storage(
 #[cfg(unix)]
 pub(crate) fn recv_udp_msg(fd: i32, buf: &mut [u8]) -> std::io::Result<UdpRecvOutcome> {
     loop {
-        let mut iov = nix::libc::iovec {
-            iov_base: buf.as_mut_ptr() as *mut nix::libc::c_void,
-            iov_len: buf.len(),
-        };
-        let mut storage: nix::libc::sockaddr_storage = unsafe { std::mem::zeroed() };
-        let mut msghdr: nix::libc::msghdr = unsafe { std::mem::zeroed() };
-        msghdr.msg_name = &mut storage as *mut _ as *mut nix::libc::c_void;
-        msghdr.msg_namelen =
+        let mut storage = std::mem::MaybeUninit::<nix::libc::sockaddr_storage>::uninit();
+        // Only clear `ss_family` (2 bytes) instead of zeroing the full 128-byte storage.
+        unsafe {
+            std::ptr::addr_of_mut!((*storage.as_mut_ptr()).ss_family).write(0);
+        }
+        let mut namelen =
             std::mem::size_of::<nix::libc::sockaddr_storage>() as nix::libc::socklen_t;
-        msghdr.msg_iov = &mut iov;
-        msghdr.msg_iovlen = 1;
 
-        let ret = unsafe { nix::libc::recvmsg(fd, &mut msghdr, 0) };
+        let ret = unsafe {
+            nix::libc::recvfrom(
+                fd,
+                buf.as_mut_ptr() as *mut nix::libc::c_void,
+                buf.len(),
+                0,
+                storage.as_mut_ptr() as *mut nix::libc::sockaddr,
+                &mut namelen,
+            )
+        };
         if ret < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -213,13 +218,15 @@ pub(crate) fn recv_udp_msg(fd: i32, buf: &mut [u8]) -> std::io::Result<UdpRecvOu
             }
             return Err(err);
         }
+        // SAFETY: `recvfrom` initialized `storage` up to `namelen` bytes (or left `ss_family == 0`).
+        let storage = unsafe { storage.assume_init_ref() };
         if ret == 0 {
-            if msghdr.msg_namelen == 0 || storage.ss_family == 0 {
+            if namelen == 0 || storage.ss_family == 0 {
                 return Ok(UdpRecvOutcome::Eof);
             }
             return Ok(UdpRecvOutcome::ZeroAddressed);
         }
-        let peer = parse_raw_sockaddr_storage(&storage, msghdr.msg_namelen);
+        let peer = parse_raw_sockaddr_storage(storage, namelen);
         return Ok(UdpRecvOutcome::Data(ret as usize, peer));
     }
 }
