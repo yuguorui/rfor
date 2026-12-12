@@ -263,6 +263,10 @@ fn bind_udp_listener(addr: std::net::SocketAddr) -> Result<UdpSocket> {
     let socket = new_tproxy_listener_socket(addr, socket2::Type::DGRAM)?;
     setup_udp_orig_dst_opts(socket.as_raw_fd(), addr.is_ipv6())
         .context("failed to set UDP original-destination option")?;
+    crate::utils::tune_udp_socket_buffers(
+        &SockRef::from(&socket),
+        crate::utils::UDP_LISTENER_SOCKBUF_BYTES,
+    );
     socket.bind(&SockAddr::from(addr))?;
     Ok(UdpSocket::from_std(socket.into())?)
 }
@@ -928,6 +932,10 @@ async fn udp_socket_bind_to_any_with_flag(
     }
     let source_socket =
         UdpSocket::from_std(std::net::UdpSocket::from(owned_fd))?;
+    crate::utils::tune_udp_socket_buffers(
+        &SockRef::from(&source_socket),
+        crate::utils::UDP_SESSION_SOCKBUF_BYTES,
+    );
     prepare_socket_bypass_mangle(source_socket.as_raw_fd()).await?;
     return Ok(source_socket);
 }
@@ -1026,7 +1034,10 @@ async fn relay_udp_packet(
 
     // Send all buffered packets (including the initial packet)
     for packet in &buffered_packets {
-        if let Err(e) = target_socket.send_to(packet, &send_target).await {
+        if let Err(e) = target_socket
+            .send_to(packet, &send_target)
+            .await
+        {
             if is_udp_peer_closed(&e) {
                 send_icmp_port_unreachable(source_sockaddr, target_sockaddr, packet).await;
                 return Ok(());
@@ -1051,7 +1062,8 @@ async fn relay_udp_packet(
     // as DNS; do not infer the protocol from the destination port.
     let timeout = common::udp_session_timeout(sniffed_proto, udp_timeout);
     let socket_idle_timeout = fullcone_socket_timeout.as_duration();
-    let sleep = tokio::time::sleep(timeout);
+    let mut last_active = tokio::time::Instant::now();
+    let sleep = tokio::time::sleep_until(last_active + timeout);
     tokio::pin!(sleep);
 
     // Cleanup interval for stale fullcone sockets (every 10 seconds)
@@ -1059,37 +1071,58 @@ async fn relay_udp_packet(
     tokio::pin!(cleanup_interval);
 
     const BUFFER_SIZE: usize = 0x10000;
+    const UDP_BURST_BATCH: usize = 32;
     let mut dst_buffer = vec![0u8; BUFFER_SIZE];
     let mut src_buffer = vec![0u8; BUFFER_SIZE];
     loop {
         tokio::select! {
             // Handle packets forwarded from other tasks via channel
-            Some(packet) = packet_rx.recv() => {
-                sleep.as_mut().set(tokio::time::sleep(timeout));
-                last_client_payload.clear();
-                last_client_payload.extend_from_slice(&packet[..packet.len().min(64)]);
-                match target_socket.send_to(&packet, &send_target).await {
-                    Ok(_) => {
-                        UDP_STATS.add_bytes(packet.len() as u64);
-                        debug!("udp relay (forwarded): {:?} -> {} with bytes {}",
-                               source_sockaddr, &dst_addr, packet.len());
+            Some(first_packet) = packet_rx.recv() => {
+                let mut batch_bytes = 0u64;
+                let mut closed = false;
+                let mut next_pkt = Some(first_packet);
+                for i in 0..UDP_BURST_BATCH {
+                    let packet = if i == 0 {
+                        next_pkt.take().unwrap()
+                    } else {
+                        match packet_rx.try_recv() {
+                            Ok(p) => p,
+                            Err(_) => break,
+                        }
+                    };
+                    last_client_payload.clear();
+                    last_client_payload.extend_from_slice(&packet[..packet.len().min(64)]);
+                    match target_socket.send_to(&packet, &send_target).await {
+                        Ok(_) => {
+                            batch_bytes += packet.len() as u64;
+                            debug!("udp relay (forwarded): {:?} -> {} with bytes {}",
+                                   source_sockaddr, &dst_addr, packet.len());
+                        }
+                        Err(e) if is_udp_peer_closed(&e) => {
+                            debug!(
+                                "udp target {:?} refused forwarded packet (ECONNREFUSED), relaying ICMP port unreachable",
+                                target_sockaddr
+                            );
+                            send_icmp_port_unreachable(
+                                source_sockaddr,
+                                target_sockaddr,
+                                &last_client_payload,
+                            )
+                            .await;
+                            closed = true;
+                            break;
+                        }
+                        Err(e) => {
+                            error!("Failed to send forwarded udp packet to target: {}", e);
+                        }
                     }
-                    Err(e) if is_udp_peer_closed(&e) => {
-                        debug!(
-                            "udp target {:?} refused forwarded packet (ECONNREFUSED), relaying ICMP port unreachable",
-                            target_sockaddr
-                        );
-                        send_icmp_port_unreachable(
-                            source_sockaddr,
-                            target_sockaddr,
-                            &last_client_payload,
-                        )
-                        .await;
-                        break;
-                    }
-                    Err(e) => {
-                        error!("Failed to send forwarded udp packet to target: {}", e);
-                    }
+                }
+                if batch_bytes > 0 {
+                    UDP_STATS.add_bytes(batch_bytes);
+                    last_active = tokio::time::Instant::now();
+                }
+                if closed {
+                    break;
                 }
             },
             data = common::recv_udp_connected(&source_socket, &mut src_buffer) => {
@@ -1102,7 +1135,7 @@ async fn relay_udp_packet(
                         break;
                     }
                     Ok(size) => {
-                        sleep.as_mut().set(tokio::time::sleep(timeout));
+                        last_active = tokio::time::Instant::now();
                         last_client_payload.clear();
                         last_client_payload.extend_from_slice(&src_buffer[..size.min(64)]);
                         match target_socket.send_to(&src_buffer[..size], &send_target).await {
@@ -1163,7 +1196,7 @@ async fn relay_udp_packet(
                         };
 
                         let r = if matches_sent_domain {
-                            source_socket.send(payload).await
+                            crate::rules::fast_udp_send(&source_socket, payload).await
                         } else if let Some(resp_ip) = common::extract_udp_response_ip(&addr) {
                             let is_expected_target = resp_ip.to_ipv6_sockaddr() == target_sockaddr.to_ipv6_sockaddr();
 
@@ -1173,7 +1206,7 @@ async fn relay_udp_packet(
                                     && matches!(send_target, crate::rules::TargetAddr::Domain { .. })
                                     && resp_ip.port() == target_sockaddr.port())
                             {
-                                source_socket.send(payload).await
+                                crate::rules::fast_udp_send(&source_socket, payload).await
                             } else if udp_fullcone {
                                 // Full-cone NAT: accept packets from non-original addresses
 
@@ -1181,7 +1214,7 @@ async fn relay_udp_packet(
                                     Some(entry) => {
                                         // Update last active time
                                         entry.last_active = Instant::now();
-                                        entry.socket.send(payload).await
+                                        crate::rules::fast_udp_send(&entry.socket, payload).await
                                     }
                                     None => {
                                         // Rate limit check for new socket creation
@@ -1211,7 +1244,7 @@ async fn relay_udp_packet(
                                                         .await
                                                     {
                                                         Ok(_) => {
-                                                            let ret = sock.send(payload).await;
+                                                            let ret = crate::rules::fast_udp_send(&sock, payload).await;
                                                             socket_sets.insert(resp_ip, FullconeSocketEntry {
                                                                 socket: sock,
                                                                 last_active: Instant::now(),
@@ -1242,7 +1275,7 @@ async fn relay_udp_packet(
                         match r {
                             Ok(sent) => {
                                 if sent > 0 {
-                                    sleep.as_mut().set(tokio::time::sleep(timeout));
+                                    last_active = tokio::time::Instant::now();
                                     UDP_STATS.add_bytes(size as u64);
                                 }
                             }
@@ -1286,7 +1319,11 @@ async fn relay_udp_packet(
                 });
             },
             _ = &mut sleep => {
-                break;
+                let deadline = last_active + timeout;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                sleep.as_mut().reset(deadline);
             }
         }
     }
