@@ -51,30 +51,37 @@ async fn bind_listener(listen_addr: &str) -> Result<TcpListener> {
 }
 
 async fn bind_udp_relay(bind_addr: &str) -> Result<UdpSocket> {
-    #[cfg(target_os = "openbsd")]
-    {
-        use socket2::{Domain, Type};
-        use std::net::SocketAddr;
+    let sock = {
+        #[cfg(target_os = "openbsd")]
+        {
+            use socket2::{Domain, Type};
+            use std::net::SocketAddr;
 
-        let addr: SocketAddr = bind_addr.parse().context("invalid UDP relay address")?;
-        let domain = if addr.is_ipv4() {
-            Domain::IPV4
-        } else {
-            Domain::IPV6
-        };
-        let socket = socket2::Socket::new(domain, Type::DGRAM, None)?;
-        socket.set_nonblocking(true)?;
-        if addr.is_ipv6() {
-            socket.set_only_v6(true)?;
+            let addr: SocketAddr = bind_addr.parse().context("invalid UDP relay address")?;
+            let domain = if addr.is_ipv4() {
+                Domain::IPV4
+            } else {
+                Domain::IPV6
+            };
+            let socket = socket2::Socket::new(domain, Type::DGRAM, None)?;
+            socket.set_nonblocking(true)?;
+            if addr.is_ipv6() {
+                socket.set_only_v6(true)?;
+            }
+            socket.bind(&socket2::SockAddr::from(addr))?;
+            let socket: std::net::UdpSocket = socket.into();
+            UdpSocket::from_std(socket)?
         }
-        socket.bind(&socket2::SockAddr::from(addr))?;
-        let socket: std::net::UdpSocket = socket.into();
-        Ok(UdpSocket::from_std(socket)?)
-    }
-    #[cfg(not(target_os = "openbsd"))]
-    {
-        Ok(UdpSocket::bind(bind_addr).await?)
-    }
+        #[cfg(not(target_os = "openbsd"))]
+        {
+            UdpSocket::bind(bind_addr).await?
+        }
+    };
+    crate::utils::tune_udp_socket_buffers(
+        &socket2::SockRef::from(&sock),
+        crate::utils::UDP_SESSION_SOCKBUF_BYTES,
+    );
+    Ok(sock)
 }
 
 pub async fn socks5_worker() -> Result<()> {
@@ -221,8 +228,8 @@ async fn transfer_udp_with_timeout<T: AsyncRead + AsyncWrite + Unpin + Send>(
             _ = &mut sleep => return Ok(()),
             recv = inbound.recv_from(&mut req_buf) => {
                 let (size, client_addr) = recv?;
-                let (frag, target_addr, data) =
-                    fast_socks5::parse_udp_request(&req_buf[..size]).await?;
+                let (frag, dst_addr, hdr_len) =
+                    crate::rules::parse_socks5_udp_packet(&req_buf[..size])?;
                 if frag != 0 {
                     debug!(
                         "socks5 udp associate: dropping fragmented initial datagram (frag={})",
@@ -230,8 +237,7 @@ async fn transfer_udp_with_timeout<T: AsyncRead + AsyncWrite + Unpin + Send>(
                     );
                     continue;
                 }
-                let dst_addr = crate::rules::TargetAddr::try_from_socks5(target_addr)?;
-                break (client_addr, dst_addr, data.to_vec());
+                break (client_addr, dst_addr, req_buf[hdr_len..size].to_vec());
             }
         }
     };
@@ -248,29 +254,42 @@ async fn transfer_udp_with_timeout<T: AsyncRead + AsyncWrite + Unpin + Send>(
     };
 
     // 2. Resolve route and drop SETTINGS read guard before async connect / handshake
-    let (outbound, debug_timing, disable_ipv6, route_dur) = {
+    let (outbound, debug_timing, disable_ipv6, udp_fullcone, route_dur) = {
         let settings = get_settings().read().await;
         let (outbound, dur) = settings.routetable.resolve_dgram_outbound(&context)?;
-        (outbound, settings.debug, settings.disable_ipv6, dur)
+        (
+            outbound,
+            settings.debug,
+            settings.disable_ipv6,
+            settings.udp_fullcone,
+            dur,
+        )
     };
     let dgram_sock = crate::rules::RouteTable::connect_dgram_outbound(
         outbound,
         &context,
         debug_timing,
         disable_ipv6,
+        !udp_fullcone,
         route_dur,
     )
     .await?;
-    dgram_sock.send_to(&first_data, context.dst_addr).await?;
+    dgram_sock.send_to(&first_data, &context.dst_addr).await?;
     UDP_STATS.add_bytes(first_data.len() as u64);
-    sleep.as_mut().set(tokio::time::sleep(udp_timeout));
+    let mut last_active = tokio::time::Instant::now();
+    sleep.as_mut().reset(last_active + udp_timeout);
 
     // 3. Start the UDP request/response loop.
     //
     // RFC 1928 keeps the UDP associate alive through the TCP control
     // connection, so watch it for EOF alongside idle timeout and tear the
     // session down once the client disconnects or goes idle.
-    let mut resp_buf = vec![0u8; 0x10000];
+    // Reserve headroom before the receive slice so SOCKS5 UDP response headers
+    // can be prepended in-place with zero payload copy and a single flat `send(2)`.
+    const HEADROOM: usize = crate::rules::MAX_SOCKS5_UDP_HEADER_LEN;
+    let is_socks5_out = dgram_sock.is_socks5();
+    let mut resp_buf = vec![0u8; HEADROOM + 0x10000];
+    let mut hdr = [0u8; HEADROOM];
     loop {
         tokio::select! {
             ctrl = parent_sock.read(&mut ctrl_buf) => {
@@ -280,41 +299,49 @@ async fn transfer_udp_with_timeout<T: AsyncRead + AsyncWrite + Unpin + Send>(
                     Err(e) => return Err(e.into()),
                 }
             }
-            recv = inbound.recv_from(&mut req_buf) => {
-                let (size, _) = recv?;
-                let (frag, target_addr, data) =
-                    fast_socks5::parse_udp_request(&req_buf[..size]).await?;
+            recv = inbound.recv(&mut req_buf) => {
+                let size = recv?;
+                let (frag, dst, hdr_len, is_v4_mapped) =
+                    crate::rules::parse_socks5_udp_packet_ref(&req_buf[..size])?;
                 if frag != 0 {
                     // RFC 1928 Section 7: implementations that do not support fragmentation
                     // MUST drop fragmented datagrams without closing the association.
                     debug!("socks5 udp associate: dropping fragmented datagram (frag={})", frag);
                     continue;
                 }
-                let dst = crate::rules::TargetAddr::try_from_socks5(target_addr)?;
-                dgram_sock.send_to(data, dst).await?;
-                UDP_STATS.add_bytes(data.len() as u64);
-                sleep.as_mut().set(tokio::time::sleep(udp_timeout));
+                let payload_len = size - hdr_len;
+                if is_socks5_out && !is_v4_mapped {
+                    // Already a valid RFC 1928 SOCKS5 UDP datagram: forward raw bytes
+                    // directly with zero re-encoding and zero payload copy.
+                    dgram_sock.send_raw_socks5(&req_buf[..size]).await?;
+                } else {
+                    dgram_sock.send_to_ref(&req_buf[hdr_len..size], dst).await?;
+                }
+                UDP_STATS.add_bytes(payload_len as u64);
+                last_active = tokio::time::Instant::now();
             }
-            resp = dgram_sock.recv_from(&mut resp_buf) => {
-                let (size, remote_addr) = resp?;
-                if size == 0 {
+            resp = dgram_sock.recv_from(&mut resp_buf[HEADROOM..]) => {
+                let (range, remote_addr) = resp?;
+                if range.is_empty() {
                     break;
                 }
-                let mut data = match remote_addr {
-                    crate::rules::TargetAddr::Ip(sockaddr) => {
-                        fast_socks5::new_udp_header(sockaddr)
-                    }
-                    crate::rules::TargetAddr::Domain { name, port, .. } => {
-                        fast_socks5::new_udp_header((name.as_str(), port))
-                    }
-                }
-                .context("target address is not a valid domain or ip")?;
-                data.extend_from_slice(&resp_buf[..size]);
-                inbound.send(&data).await?;
-                UDP_STATS.add_bytes(size as u64);
-                sleep.as_mut().set(tokio::time::sleep(udp_timeout));
+                let payload_start = HEADROOM + range.start;
+                let payload_end = HEADROOM + range.end;
+                let payload_len = payload_end - payload_start;
+                let hdr_len = crate::rules::encode_socks5_udp_header(&remote_addr, &mut hdr)?;
+                let pkt_start = payload_start - hdr_len;
+                resp_buf[pkt_start..payload_start].copy_from_slice(&hdr[..hdr_len]);
+                crate::rules::fast_udp_send(&inbound, &resp_buf[pkt_start..payload_end]).await?;
+                UDP_STATS.add_bytes(payload_len as u64);
+                last_active = tokio::time::Instant::now();
             }
-            _ = &mut sleep => break,
+            _ = &mut sleep => {
+                let deadline = last_active + udp_timeout;
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                sleep.as_mut().reset(deadline);
+            }
         }
     }
     Ok(())

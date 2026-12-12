@@ -263,7 +263,7 @@ async fn relay_udp_packet(
     };
 
     for packet in &buffered_packets {
-        target_socket.send_to(packet, send_target.clone()).await?;
+        target_socket.send_to(packet, &send_target).await?;
         UDP_STATS.add_bytes(packet.len() as u64);
     }
 
@@ -281,7 +281,7 @@ async fn relay_udp_packet(
             maybe_packet = packet_rx.recv() => {
                 let Some(packet) = maybe_packet else { break };
                 sleep.as_mut().set(tokio::time::sleep(timeout));
-                match target_socket.send_to(&packet, send_target.clone()).await {
+                match target_socket.send_to(&packet, &send_target).await {
                     Ok(_) => {
                         UDP_STATS.add_bytes(packet.len() as u64);
                         debug!("NE udp relay: {:?} -> {} ({} bytes)", source_sockaddr, &dst_addr, packet.len());
@@ -294,8 +294,10 @@ async fn relay_udp_packet(
             }
             val = target_socket.recv_from(&mut dst_buffer) => {
                 match val {
-                    Ok((0, _)) => break,
-                    Ok((size, addr)) => {
+                    Ok((range, _)) if range.is_empty() => break,
+                    Ok((range, addr)) => {
+                        let payload = &dst_buffer[range];
+                        let size = payload.len();
                         let matches_sent_domain = match (&addr, &send_target) {
                             (
                                 TargetAddr::Domain { name: rname, port: rport, .. },
@@ -347,7 +349,7 @@ async fn relay_udp_packet(
                         sleep.as_mut().set(tokio::time::sleep(timeout));
                         UDP_STATS.add_bytes(size as u64);
                         match reply_tx.try_send((
-                            dst_buffer[..size].to_vec(),
+                            payload.to_vec(),
                             reply_src,
                             source_sockaddr,
                         )) {

@@ -670,7 +670,7 @@ pub(crate) enum UdpRouteOutcome {
         outbound_name: String,
     },
     Ready {
-        target_socket: Box<dyn ProxyDgram>,
+        target_socket: ProxyDgram,
         dst_addr: TargetAddr,
         sniffed_proto: Option<SniffedProtocol>,
         buffered_packets: Vec<bytes::Bytes>,
@@ -713,10 +713,16 @@ pub(crate) async fn prepare_udp_route(
 
     // Resolve synchronously and drop the SETTINGS read guard before any async DNS /
     // SOCKS5 handshake or socket-mark lookup so concurrent reloads can never deadlock.
-    let (outbound, debug_timing, disable_ipv6, route_dur) = {
+    let (outbound, debug_timing, disable_ipv6, udp_fullcone, route_dur) = {
         let settings = get_settings().read().await;
         let (outbound, dur) = settings.routetable.resolve_dgram_outbound(&ctx)?;
-        (outbound, settings.debug, settings.disable_ipv6, dur)
+        (
+            outbound,
+            settings.debug,
+            settings.disable_ipv6,
+            settings.udp_fullcone,
+            dur,
+        )
     };
     let outbound_name = outbound.name().to_string();
     let is_drop = matches!(outbound.target(), OutboundTarget::Drop);
@@ -727,6 +733,7 @@ pub(crate) async fn prepare_udp_route(
         &ctx,
         debug_timing,
         disable_ipv6,
+        !udp_fullcone,
         route_dur,
     )
     .await

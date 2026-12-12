@@ -1026,10 +1026,7 @@ async fn relay_udp_packet(
 
     // Send all buffered packets (including the initial packet)
     for packet in &buffered_packets {
-        if let Err(e) = target_socket
-            .send_to(packet, send_target.clone())
-            .await
-        {
+        if let Err(e) = target_socket.send_to(packet, &send_target).await {
             if is_udp_peer_closed(&e) {
                 send_icmp_port_unreachable(source_sockaddr, target_sockaddr, packet).await;
                 return Ok(());
@@ -1071,7 +1068,7 @@ async fn relay_udp_packet(
                 sleep.as_mut().set(tokio::time::sleep(timeout));
                 last_client_payload.clear();
                 last_client_payload.extend_from_slice(&packet[..packet.len().min(64)]);
-                match target_socket.send_to(&packet, send_target.clone()).await {
+                match target_socket.send_to(&packet, &send_target).await {
                     Ok(_) => {
                         UDP_STATS.add_bytes(packet.len() as u64);
                         debug!("udp relay (forwarded): {:?} -> {} with bytes {}",
@@ -1108,7 +1105,7 @@ async fn relay_udp_packet(
                         sleep.as_mut().set(tokio::time::sleep(timeout));
                         last_client_payload.clear();
                         last_client_payload.extend_from_slice(&src_buffer[..size.min(64)]);
-                        match target_socket.send_to(&src_buffer[..size], send_target.clone()).await {
+                        match target_socket.send_to(&src_buffer[..size], &send_target).await {
                             Ok(_) => {
                                 UDP_STATS.add_bytes(size as u64);
                                 debug!("udp relay: {:?} -> {} with bytes {}", source_sockaddr, &dst_addr, size);
@@ -1147,14 +1144,16 @@ async fn relay_udp_packet(
             },
             val = target_socket.recv_from(&mut dst_buffer) => {
                 match val {
-                    Ok((0, _)) => {
+                    Ok((range, _)) if range.is_empty() => {
                         debug!(
                             "udp relay closing session for {} on target socket EOF",
                             target_sockaddr
                         );
                         break;
                     }
-                    Ok((size, addr)) => {
+                    Ok((range, addr)) => {
+                        let payload = &dst_buffer[range];
+                        let size = payload.len();
                         let matches_sent_domain = match (&addr, &send_target) {
                             (
                                 crate::rules::TargetAddr::Domain { name: rname, port: rport, .. },
@@ -1164,7 +1163,7 @@ async fn relay_udp_packet(
                         };
 
                         let r = if matches_sent_domain {
-                            source_socket.send(&dst_buffer[..size]).await
+                            source_socket.send(payload).await
                         } else if let Some(resp_ip) = common::extract_udp_response_ip(&addr) {
                             let is_expected_target = resp_ip.to_ipv6_sockaddr() == target_sockaddr.to_ipv6_sockaddr();
 
@@ -1174,7 +1173,7 @@ async fn relay_udp_packet(
                                     && matches!(send_target, crate::rules::TargetAddr::Domain { .. })
                                     && resp_ip.port() == target_sockaddr.port())
                             {
-                                source_socket.send(&dst_buffer[..size]).await
+                                source_socket.send(payload).await
                             } else if udp_fullcone {
                                 // Full-cone NAT: accept packets from non-original addresses
 
@@ -1182,7 +1181,7 @@ async fn relay_udp_packet(
                                     Some(entry) => {
                                         // Update last active time
                                         entry.last_active = Instant::now();
-                                        entry.socket.send(&dst_buffer[..size]).await
+                                        entry.socket.send(payload).await
                                     }
                                     None => {
                                         // Rate limit check for new socket creation
@@ -1212,7 +1211,7 @@ async fn relay_udp_packet(
                                                         .await
                                                     {
                                                         Ok(_) => {
-                                                            let ret = sock.send(&dst_buffer[..size]).await;
+                                                            let ret = sock.send(payload).await;
                                                             socket_sets.insert(resp_ip, FullconeSocketEntry {
                                                                 socket: sock,
                                                                 last_active: Instant::now(),

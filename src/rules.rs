@@ -659,7 +659,7 @@ impl RouteTable {
         match outbound.target() {
             OutboundTarget::Direct => {
                 let sock_addr =
-                    resolve_target_addr_with_v6(context.dst_addr.clone(), disable_ipv6).await?;
+                    resolve_target_addr_with_v6(&context.dst_addr, disable_ipv6).await?;
                 let use_ipv4 = if cfg!(any(
                     target_os = "freebsd",
                     target_os = "openbsd",
@@ -842,13 +842,18 @@ impl RouteTable {
     }
 
     /// Connect a previously resolved UDP outbound without holding an outer `SETTINGS` read lock.
+    ///
+    /// When `allow_connect` is `true` (non-fullcone single-destination TPROXY/NE sessions),
+    /// a `DIRECT` UDP socket with a resolved target address is `connect(2)`ed once at setup
+    /// time so the kernel caches the route instead of performing a route lookup on every packet.
     pub async fn connect_dgram_outbound(
         outbound: ResolvedOutbound,
         context: &RouteContext,
         debug_timing: bool,
         disable_ipv6: bool,
+        allow_connect: bool,
         route_duration: Duration,
-    ) -> tokio::io::Result<Box<dyn ProxyDgram>> {
+    ) -> tokio::io::Result<ProxyDgram> {
         info!(
             "{} -> Outbound({}){}",
             context,
@@ -879,14 +884,16 @@ impl RouteTable {
                     std::io::Error::new(std::io::ErrorKind::InvalidInput, "inbound_proto is None")
                 })?;
 
-                let target_ip = match &context.dst_addr {
-                    TargetAddr::Ip(addr) => Some(addr.ip()),
+                let target_sockaddr = match &context.dst_addr {
+                    TargetAddr::Ip(addr) => Some(*addr),
                     TargetAddr::Domain {
                         resolved: Some(addr),
                         ..
-                    } => Some(addr.ip()),
+                    } => Some(*addr),
                     TargetAddr::Domain { resolved: None, .. } => None,
                 };
+                let target_ip = target_sockaddr.map(|addr| addr.ip());
+                let mut connected_peer: Option<SocketAddr> = None;
 
                 #[cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))]
                 if let InboundProtocol::TPROXY = inbound_proto {
@@ -910,20 +917,10 @@ impl RouteTable {
                         // Keep the upstream socket connected for the lifetime of this
                         // (source, target) session when source preservation is on.
                         #[cfg(target_os = "openbsd")]
-                        {
-                            let target = match &context.dst_addr {
-                                TargetAddr::Ip(addr) => Some(*addr),
-                                TargetAddr::Domain {
-                                    resolved: Some(addr),
-                                    ..
-                                } => Some(*addr),
-                                _ => None,
-                            };
-                            if let Some(addr) = target {
-                                raw_sock.connect(&socket2::SockAddr::from(
-                                    crate::tproxy::native_sockaddr(addr),
-                                ))?;
-                            }
+                        if let Some(addr) = target_sockaddr {
+                            let native = crate::tproxy::native_sockaddr(addr);
+                            raw_sock.connect(&socket2::SockAddr::from(native))?;
+                            connected_peer = Some(native);
                         }
                     }
                 }
@@ -949,9 +946,42 @@ impl RouteTable {
                     let _ = (inbound_proto, target_ip); // Suppress unused variable warning
                 }
 
+                // Connect single-target non-fullcone direct UDP sockets AFTER setting
+                // SO_MARK / SO_USER_COOKIE so the kernel caches the outbound route and
+                // skips per-packet route lookups (~2x lower kernel TX CPU).
+                if allow_connect && connected_peer.is_none() {
+                    if let Some(raw_dst) = target_sockaddr {
+                        let wire_dst = if use_ipv4 {
+                            native_socket_addr(raw_dst)
+                        } else if cfg!(any(
+                            target_os = "freebsd",
+                            target_os = "openbsd",
+                            target_os = "macos"
+                        )) {
+                            native_socket_addr(raw_dst)
+                        } else {
+                            raw_dst.to_ipv6_sockaddr()
+                        };
+                        if wire_dst.is_ipv4() == use_ipv4
+                            && raw_sock.connect(&socket2::SockAddr::from(wire_dst)).is_ok()
+                        {
+                            connected_peer = Some(wire_dst);
+                        }
+                    }
+                }
+
                 let std_sock: std::net::UdpSocket = raw_sock.into();
+                crate::utils::tune_udp_socket_buffers(
+                    &socket2::SockRef::from(&std_sock),
+                    crate::utils::UDP_SESSION_SOCKBUF_BYTES,
+                );
                 let sock = UdpSocket::from_std(std_sock)?;
-                Ok(Box::new(DirectUdpDgram { sock, disable_ipv6 }))
+                Ok(ProxyDgram::Direct(DirectUdpDgram {
+                    sock,
+                    disable_ipv6,
+                    connected_peer,
+                    disconnected: std::sync::atomic::AtomicBool::new(false),
+                }))
             }
             OutboundTarget::Drop => Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -991,6 +1021,10 @@ impl RouteTable {
                 .await??;
 
                 let out_udp = UdpSocket::bind(socks_udp_bind).await?;
+                crate::utils::tune_udp_socket_buffers(
+                    &socket2::SockRef::from(&out_udp),
+                    crate::utils::UDP_SESSION_SOCKBUF_BYTES,
+                );
                 #[cfg(any(
                     target_os = "linux",
                     target_os = "freebsd",
@@ -1019,7 +1053,7 @@ impl RouteTable {
                         .await?
                         .map_err(|e| map_socks5_udp_error(proxy_url.as_str(), e))?
                 };
-                Ok(Box::new(sock))
+                Ok(ProxyDgram::Socks5(Socks5UdpDgram { inner: sock }))
             }
         }
     }
@@ -1103,18 +1137,18 @@ async fn resolve_host_port(
 }
 
 async fn resolve_target_addr_with_v6(
-    target: TargetAddr,
+    target: &TargetAddr,
     disable_ipv6: bool,
 ) -> tokio::io::Result<SocketAddr> {
     let raw = match target {
-        TargetAddr::Ip(addr) => addr,
+        TargetAddr::Ip(addr) => *addr,
         TargetAddr::Domain {
             name,
             port,
             resolved,
         } => match resolved {
-            Some(sock) => sock,
-            None => resolve_host_port(name.as_str(), port, disable_ipv6).await?,
+            Some(sock) => *sock,
+            None => resolve_host_port(name.as_str(), *port, disable_ipv6).await?,
         },
     };
 
@@ -1297,22 +1331,387 @@ pub async fn prepare_socket_bypass_mangle_for_addr(
     Ok(())
 }
 
-#[async_trait::async_trait]
-pub trait ProxyDgram: Send + Sync {
-    async fn recv_from(&self, buf: &mut [u8]) -> tokio::io::Result<(usize, TargetAddr)>;
-    async fn send_to(&self, buf: &[u8], target: TargetAddr) -> tokio::io::Result<usize>;
+/// Maximum RFC 1928 Section 7 SOCKS5 UDP header size:
+/// RSV(2) + FRAG(1) + ATYP(1) + LEN(1) + DOMAIN(255) + PORT(2).
+pub(crate) const MAX_SOCKS5_UDP_HEADER_LEN: usize = 4 + 1 + 255 + 2;
+
+/// Encode a borrowed RFC 1928 Section 7 SOCKS5 UDP header into a stack buffer with zero heap allocation.
+pub(crate) fn encode_socks5_udp_header_ref(
+    target: TargetAddrRef<'_>,
+    out: &mut [u8; MAX_SOCKS5_UDP_HEADER_LEN],
+) -> std::io::Result<usize> {
+    out[0] = 0; // RSV
+    out[1] = 0; // RSV
+    out[2] = 0; // FRAG
+    match target {
+        TargetAddrRef::Ip(addr) => match native_socket_addr(addr) {
+            SocketAddr::V4(v4) => {
+                out[3] = 0x01; // ATYP = IPv4
+                out[4..8].copy_from_slice(&v4.ip().octets());
+                out[8..10].copy_from_slice(&v4.port().to_be_bytes());
+                Ok(10)
+            }
+            SocketAddr::V6(v6) => {
+                out[3] = 0x04; // ATYP = IPv6
+                out[4..20].copy_from_slice(&v6.ip().octets());
+                out[20..22].copy_from_slice(&v6.port().to_be_bytes());
+                Ok(22)
+            }
+        },
+        TargetAddrRef::Domain { name, port } => {
+            let bytes = name.as_bytes();
+            if bytes.is_empty() || bytes.len() > u8::MAX as usize {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid SOCKS5 UDP domain length: {}", bytes.len()),
+                ));
+            }
+            out[3] = 0x03; // ATYP = DOMAINNAME
+            out[4] = bytes.len() as u8;
+            let end = 5 + bytes.len();
+            out[5..end].copy_from_slice(bytes);
+            out[end..end + 2].copy_from_slice(&port.to_be_bytes());
+            Ok(end + 2)
+        }
+    }
+}
+
+/// Encode an RFC 1928 Section 7 SOCKS5 UDP header into a stack buffer with zero heap allocation.
+pub(crate) fn encode_socks5_udp_header(
+    target: &TargetAddr,
+    out: &mut [u8; MAX_SOCKS5_UDP_HEADER_LEN],
+) -> std::io::Result<usize> {
+    let target_ref = match target {
+        TargetAddr::Ip(addr) => TargetAddrRef::Ip(*addr),
+        TargetAddr::Domain { name, port, .. } => TargetAddrRef::Domain {
+            name: name.as_str(),
+            port: *port,
+        },
+    };
+    encode_socks5_udp_header_ref(target_ref, out)
+}
+
+/// Synchronously parse an RFC 1928 Section 7 SOCKS5 UDP datagram header in-place.
+/// Returns `(frag, target_addr, header_len)` so the payload is `&packet[header_len..]`.
+pub(crate) fn parse_socks5_udp_packet(
+    packet: &[u8],
+) -> std::io::Result<(u8, TargetAddr, usize)> {
+    let (frag, target_ref, hdr_len, _) = parse_socks5_udp_packet_ref(packet)?;
+    let target = match target_ref {
+        TargetAddrRef::Ip(addr) => TargetAddr::Ip(addr),
+        TargetAddrRef::Domain { name, port } => {
+            let domain = DomainName::try_from(name).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid SOCKS5 target domain '{name}': {e}"),
+                )
+            })?;
+            TargetAddr::Domain {
+                name: domain,
+                port,
+                resolved: None,
+            }
+        }
+    };
+    Ok((frag, target, hdr_len))
+}
+
+/// Borrowed view of a parsed SOCKS5 UDP target address (zero heap allocation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetAddrRef<'a> {
+    Ip(SocketAddr),
+    Domain { name: &'a str, port: u16 },
+}
+
+/// Synchronously parse an RFC 1928 Section 7 SOCKS5 UDP datagram header without
+/// heap-allocating domain strings. Returns `(frag, target_ref, header_len, is_v4_mapped_v6)`.
+pub(crate) fn parse_socks5_udp_packet_ref(
+    packet: &[u8],
+) -> std::io::Result<(u8, TargetAddrRef<'_>, usize, bool)> {
+    if packet.len() < 4 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "truncated SOCKS5 UDP header",
+        ));
+    }
+    if packet[0] != 0 || packet[1] != 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "non-zero SOCKS5 UDP RSV field",
+        ));
+    }
+    let frag = packet[2];
+    let atyp = packet[3];
+    match atyp {
+        0x01 => {
+            if packet.len() < 10 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated SOCKS5 IPv4 UDP header",
+                ));
+            }
+            let ip = std::net::Ipv4Addr::new(packet[4], packet[5], packet[6], packet[7]);
+            let port = u16::from_be_bytes([packet[8], packet[9]]);
+            Ok((
+                frag,
+                TargetAddrRef::Ip(SocketAddr::V4(std::net::SocketAddrV4::new(ip, port))),
+                10,
+                false,
+            ))
+        }
+        0x04 => {
+            if packet.len() < 22 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated SOCKS5 IPv6 UDP header",
+                ));
+            }
+            let mut octets = [0u8; 16];
+            octets.copy_from_slice(&packet[4..20]);
+            let v6 = Ipv6Addr::from(octets);
+            let port = u16::from_be_bytes([packet[20], packet[21]]);
+            let is_v4_mapped = v6.to_ipv4_mapped().is_some();
+            Ok((
+                frag,
+                TargetAddrRef::Ip(SocketAddr::V6(std::net::SocketAddrV6::new(v6, port, 0, 0))),
+                22,
+                is_v4_mapped,
+            ))
+        }
+        0x03 => {
+            if packet.len() < 5 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated SOCKS5 domain UDP header",
+                ));
+            }
+            let dlen = packet[4] as usize;
+            let hdr_len = 5 + dlen + 2;
+            if packet.len() < hdr_len {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "truncated SOCKS5 domain UDP header",
+                ));
+            }
+            let host = std::str::from_utf8(&packet[5..5 + dlen]).map_err(|_| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid UTF-8 in SOCKS5 UDP domain",
+                )
+            })?;
+            let port = u16::from_be_bytes([packet[5 + dlen], packet[6 + dlen]]);
+            if let Some(ip) = parse_ip_literal(host) {
+                Ok((frag, TargetAddrRef::Ip(SocketAddr::new(ip, port)), hdr_len, false))
+            } else {
+                if !crate::utils::is_valid_domain(host) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("invalid SOCKS5 target domain '{host}'"),
+                    ));
+                }
+                Ok((
+                    frag,
+                    TargetAddrRef::Domain { name: host, port },
+                    hdr_len,
+                    false,
+                ))
+            }
+        }
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("unsupported SOCKS5 UDP ATYP {other:#x}"),
+        )),
+    }
+}
+
+/// Send a slice on a connected `UdpSocket`, using the non-blocking `try_send` fast path
+/// first to avoid unnecessary Tokio coop budget consumption before falling back to `.await`.
+#[inline]
+pub(crate) async fn fast_udp_send(sock: &UdpSocket, data: &[u8]) -> tokio::io::Result<usize> {
+    match sock.try_send(data) {
+        Ok(n) => Ok(n),
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => sock.send(data).await,
+        Err(e) => Err(e),
+    }
+}
+
+/// Send `[header, payload]` as a single contiguous datagram on a connected `UdpSocket`
+/// via `send(2)`. Uses an uninitialized stack buffer for standard & jumbo UDP/QUIC
+/// payloads (<= 9216 bytes, matching macOS `net.inet.udp.maxdgram` and 9000B jumbo MTU)
+/// to avoid both heap allocation and `sendmsg(2)` scatter-gather overhead.
+pub(crate) async fn send_udp_with_header(
+    sock: &UdpSocket,
+    header: &[u8],
+    payload: &[u8],
+) -> tokio::io::Result<usize> {
+    const STACK_PAYLOAD_MAX: usize = 9216;
+    const STACK_BUF_LEN: usize = MAX_SOCKS5_UDP_HEADER_LEN + STACK_PAYLOAD_MAX;
+
+    let total_len = header.len() + payload.len();
+    if total_len <= STACK_BUF_LEN {
+        // SAFETY: We initialize `buf[..total_len]` via `copy_nonoverlapping` before
+        // forming the `&[u8]` slice passed to `sock.send`.
+        let mut buf = std::mem::MaybeUninit::<[u8; STACK_BUF_LEN]>::uninit();
+        let slice = unsafe {
+            let ptr = buf.as_mut_ptr() as *mut u8;
+            std::ptr::copy_nonoverlapping(header.as_ptr(), ptr, header.len());
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), ptr.add(header.len()), payload.len());
+            std::slice::from_raw_parts(ptr, total_len)
+        };
+        let sent = fast_udp_send(sock, slice).await?;
+        Ok(sent.saturating_sub(header.len()))
+    } else {
+        let mut buf = Vec::with_capacity(total_len);
+        buf.extend_from_slice(header);
+        buf.extend_from_slice(payload);
+        let sent = fast_udp_send(sock, &buf).await?;
+        Ok(sent.saturating_sub(header.len()))
+    }
+}
+
+/// Statically-dispatched outbound UDP datagram transport (no `async_trait` future boxing).
+pub enum ProxyDgram {
+    Direct(DirectUdpDgram),
+    Socks5(Socks5UdpDgram),
+}
+
+impl ProxyDgram {
+    #[inline]
+    pub(crate) fn is_socks5(&self) -> bool {
+        matches!(self, ProxyDgram::Socks5(_))
+    }
+
+    /// Receive a datagram into `buf`, returning the payload byte range inside `buf`
+    /// (empty range indicates EOF) and its remote `TargetAddr`.
+    pub async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> tokio::io::Result<(std::ops::Range<usize>, TargetAddr)> {
+        match self {
+            ProxyDgram::Direct(d) => d.recv_from(buf).await,
+            ProxyDgram::Socks5(s) => s.recv_from(buf).await,
+        }
+    }
+
+    pub async fn send_to(&self, buf: &[u8], target: &TargetAddr) -> tokio::io::Result<usize> {
+        match self {
+            ProxyDgram::Direct(d) => d.send_to(buf, target).await,
+            ProxyDgram::Socks5(s) => s.send_to(buf, target).await,
+        }
+    }
+
+    /// Send using a borrowed `TargetAddrRef` (zero heap allocation for `ATYP=DOMAIN`).
+    pub(crate) async fn send_to_ref(
+        &self,
+        buf: &[u8],
+        target: TargetAddrRef<'_>,
+    ) -> tokio::io::Result<usize> {
+        match self {
+            ProxyDgram::Direct(d) => d.send_to_ref(buf, target).await,
+            ProxyDgram::Socks5(s) => s.send_to_ref(buf, target).await,
+        }
+    }
+
+    /// Forward an already-framed, validated RFC 1928 SOCKS5 UDP packet directly
+    /// to an upstream SOCKS5 relay with zero re-encoding and zero payload copy.
+    pub(crate) async fn send_raw_socks5(&self, raw_packet: &[u8]) -> tokio::io::Result<usize> {
+        match self {
+            ProxyDgram::Socks5(s) => fast_udp_send(s.inner.get_ref(), raw_packet).await,
+            ProxyDgram::Direct(_) => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "send_raw_socks5 called on DirectUdpDgram",
+            )),
+        }
+    }
 }
 
 /// Direct UDP outbound wrapper capturing `disable_ipv6` at creation time so
 /// the per-packet `send_to` hot path never acquires the global `SETTINGS` lock.
-struct DirectUdpDgram {
+pub struct DirectUdpDgram {
     sock: UdpSocket,
     disable_ipv6: bool,
+    connected_peer: Option<SocketAddr>,
+    disconnected: std::sync::atomic::AtomicBool,
 }
 
-#[async_trait::async_trait]
-impl ProxyDgram for DirectUdpDgram {
-    async fn recv_from(&self, buf: &mut [u8]) -> tokio::io::Result<(usize, TargetAddr)> {
+impl DirectUdpDgram {
+    #[inline]
+    fn resolve_sync(&self, target: &TargetAddr) -> Option<SocketAddr> {
+        let raw = match target {
+            TargetAddr::Ip(addr) => *addr,
+            TargetAddr::Domain {
+                resolved: Some(sock),
+                ..
+            } => *sock,
+            TargetAddr::Domain { resolved: None, .. } => return None,
+        };
+        if cfg!(any(
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "macos"
+        )) || self.disable_ipv6
+        {
+            Some(native_socket_addr(raw))
+        } else {
+            Some(raw.to_ipv6_sockaddr())
+        }
+    }
+
+    /// Dissolve a `connect(2)`ed UDP socket association once if a multi-target
+    /// SOCKS5 UDP associate sends to a second destination address.
+    fn dissolve_connection(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.disconnected.swap(true, Ordering::AcqRel) {
+            #[cfg(unix)]
+            unsafe {
+                let mut sa: nix::libc::sockaddr = std::mem::zeroed();
+                sa.sa_family = nix::libc::AF_UNSPEC as _;
+                // BSD/macOS may return EAFNOSUPPORT after dissolving the association.
+                let _ = nix::libc::connect(
+                    self.sock.as_raw_fd(),
+                    &sa as *const nix::libc::sockaddr,
+                    std::mem::size_of::<nix::libc::sockaddr>() as nix::libc::socklen_t,
+                );
+            }
+        }
+    }
+
+    #[inline]
+    async fn send_to_sockaddr(&self, buf: &[u8], sock: SocketAddr) -> tokio::io::Result<usize> {
+        use std::sync::atomic::Ordering;
+        if let Some(peer) = self.connected_peer {
+            if !self.disconnected.load(Ordering::Relaxed) {
+                if peer == sock {
+                    return fast_udp_send(&self.sock, buf).await;
+                }
+                self.dissolve_connection();
+            }
+        }
+        match self.sock.try_send_to(buf, sock) {
+            Ok(size) => Ok(size),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                match self.sock.send_to(buf, sock).await {
+                    Ok(size) => Ok(size),
+                    Err(err) if err.raw_os_error() == Some(nix::libc::EISCONN) => {
+                        fast_udp_send(&self.sock, buf).await
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            // OpenBSD rejects sendto(2) on a connected UDP socket. This path is
+            // used when bind_range connects the upstream socket for
+            // divert-reply source preservation.
+            Err(err) if err.raw_os_error() == Some(nix::libc::EISCONN) => {
+                fast_udp_send(&self.sock, buf).await
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> tokio::io::Result<(std::ops::Range<usize>, TargetAddr)> {
         #[cfg(any(
             target_os = "linux",
             target_os = "freebsd",
@@ -1322,6 +1721,7 @@ impl ProxyDgram for DirectUdpDgram {
         {
             use crate::tproxy::common::{recv_udp_msg, UdpRecvOutcome};
             use std::os::unix::io::AsRawFd;
+            use std::sync::atomic::Ordering;
             use tokio::io::Interest;
 
             let eof_addr = || TargetAddr::Ip(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)));
@@ -1337,18 +1737,24 @@ impl ProxyDgram for DirectUdpDgram {
                     .try_io(try_interest, || recv_udp_msg(self.sock.as_raw_fd(), buf))
                 {
                     Ok(UdpRecvOutcome::Data(size, peer)) => {
-                        let addr = peer
+                        let connected = if !self.disconnected.load(Ordering::Relaxed) {
+                            self.connected_peer
+                        } else {
+                            None
+                        };
+                        let addr = connected
+                            .or(peer)
                             .or_else(|| self.sock.peer_addr().ok())
                             .unwrap_or_else(|| {
                                 SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
                             });
-                        return Ok((size, TargetAddr::Ip(addr)));
+                        return Ok((0..size, TargetAddr::Ip(addr)));
                     }
                     Ok(UdpRecvOutcome::ZeroAddressed) => continue,
-                    Ok(UdpRecvOutcome::Eof) => return Ok((0, eof_addr())),
+                    Ok(UdpRecvOutcome::Eof) => return Ok((0..0, eof_addr())),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         if ready.is_read_closed() {
-                            return Ok((0, eof_addr()));
+                            return Ok((0..0, eof_addr()));
                         }
                         continue;
                     }
@@ -1364,39 +1770,90 @@ impl ProxyDgram for DirectUdpDgram {
         )))]
         {
             let (size, addr) = self.sock.recv_from(buf).await?;
-            Ok((size, TargetAddr::Ip(addr)))
+            Ok((0..size, TargetAddr::Ip(addr)))
         }
     }
 
-    async fn send_to(&self, buf: &[u8], target: TargetAddr) -> tokio::io::Result<usize> {
-        let sock = resolve_target_addr_with_v6(target, self.disable_ipv6).await?;
-        match self.sock.send_to(buf, sock).await {
-            Ok(size) => Ok(size),
-            // OpenBSD rejects sendto(2) on a connected UDP socket. This path is
-            // used when bind_range connects the upstream socket for
-            // divert-reply source preservation.
-            Err(err) if err.raw_os_error() == Some(nix::libc::EISCONN) => self.sock.send(buf).await,
-            Err(err) => Err(err),
-        }
+    async fn send_to(&self, buf: &[u8], target: &TargetAddr) -> tokio::io::Result<usize> {
+        let sock = match self.resolve_sync(target) {
+            Some(s) => s,
+            None => resolve_target_addr_with_v6(target, self.disable_ipv6).await?,
+        };
+        self.send_to_sockaddr(buf, sock).await
+    }
+
+    async fn send_to_ref(
+        &self,
+        buf: &[u8],
+        target: TargetAddrRef<'_>,
+    ) -> tokio::io::Result<usize> {
+        let raw = match target {
+            TargetAddrRef::Ip(addr) => addr,
+            TargetAddrRef::Domain { name, port } => {
+                resolve_host_port(name, port, self.disable_ipv6).await?
+            }
+        };
+        let sock = if cfg!(any(
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "macos"
+        )) || self.disable_ipv6
+        {
+            native_socket_addr(raw)
+        } else {
+            raw.to_ipv6_sockaddr()
+        };
+        self.send_to_sockaddr(buf, sock).await
     }
 }
 
-#[async_trait::async_trait]
-impl ProxyDgram for fast_socks5::client::Socks5Datagram<tokio::net::TcpStream> {
-    async fn recv_from(&self, buf: &mut [u8]) -> tokio::io::Result<(usize, TargetAddr)> {
-        let (size, addr) = self
-            .recv_from(buf)
-            .await
-            .map_err(|e| tokio::io::Error::new(tokio::io::ErrorKind::NetworkUnreachable, e))?;
-        Ok((size, TargetAddr::try_from_socks5(addr)?))
+/// Zero-allocation SOCKS5 UDP outbound wrapper.
+/// Keeps `fast_socks5::client::Socks5Datagram` alive for the TCP control association
+/// while performing direct in-place `recv` and flat stack-buffer `send` on the
+/// underlying connected `UdpSocket`.
+pub struct Socks5UdpDgram {
+    inner: fast_socks5::client::Socks5Datagram<tokio::net::TcpStream>,
+}
+
+impl Socks5UdpDgram {
+    async fn recv_from(
+        &self,
+        buf: &mut [u8],
+    ) -> tokio::io::Result<(std::ops::Range<usize>, TargetAddr)> {
+        let eof_addr = || TargetAddr::Ip(SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0)));
+        let sock = self.inner.get_ref();
+        loop {
+            let size = sock.recv(buf).await?;
+            if size == 0 {
+                return Ok((0..0, eof_addr()));
+            }
+            let (frag, addr, hdr_len) = parse_socks5_udp_packet(&buf[..size])?;
+            if frag != 0 {
+                // RFC 1928 Section 7: drop fragmented datagrams without tearing down association.
+                continue;
+            }
+            if hdr_len >= size {
+                // Empty UDP payload inside valid SOCKS5 envelope; skip rather than signaling EOF.
+                continue;
+            }
+            return Ok((hdr_len..size, addr));
+        }
     }
 
-    async fn send_to(&self, buf: &[u8], target: TargetAddr) -> tokio::io::Result<usize> {
-        match target {
-            TargetAddr::Ip(addr) => self.send_to(buf, native_socket_addr(addr)).await,
-            TargetAddr::Domain { name, port, .. } => self.send_to(buf, (name.as_str(), port)).await,
-        }
-        .map_err(to_io_err)
+    async fn send_to(&self, buf: &[u8], target: &TargetAddr) -> tokio::io::Result<usize> {
+        let mut hdr = [0u8; MAX_SOCKS5_UDP_HEADER_LEN];
+        let hdr_len = encode_socks5_udp_header(target, &mut hdr)?;
+        send_udp_with_header(self.inner.get_ref(), &hdr[..hdr_len], buf).await
+    }
+
+    async fn send_to_ref(
+        &self,
+        buf: &[u8],
+        target: TargetAddrRef<'_>,
+    ) -> tokio::io::Result<usize> {
+        let mut hdr = [0u8; MAX_SOCKS5_UDP_HEADER_LEN];
+        let hdr_len = encode_socks5_udp_header_ref(target, &mut hdr)?;
+        send_udp_with_header(self.inner.get_ref(), &hdr[..hdr_len], buf).await
     }
 }
 
@@ -1522,17 +1979,18 @@ mod udp_dgram_tests {
             std::io::Error::last_os_error()
         );
 
-        let direct = DirectUdpDgram {
+        let dgram = ProxyDgram::Direct(DirectUdpDgram {
             sock,
             disable_ipv6: false,
-        };
-        let dgram: &dyn ProxyDgram = &direct;
+            connected_peer: None,
+            disconnected: std::sync::atomic::AtomicBool::new(false),
+        });
         let mut buf = [0u8; 64];
-        let (size, _) = tokio::time::timeout(Duration::from_millis(500), dgram.recv_from(&mut buf))
+        let (range, _) = tokio::time::timeout(Duration::from_millis(500), dgram.recv_from(&mut buf))
             .await
             .expect("ProxyDgram::recv_from hung after SHUT_RD")
             .expect("ProxyDgram::recv_from errored after SHUT_RD");
-        assert_eq!(size, 0);
+        assert!(range.is_empty());
     }
 
     #[tokio::test]
@@ -1550,17 +2008,101 @@ mod udp_dgram_tests {
             send_sock.send_to(b"ok", recv_addr).await.unwrap();
         });
 
-        let direct = DirectUdpDgram {
+        let dgram = ProxyDgram::Direct(DirectUdpDgram {
             sock: recv_sock,
             disable_ipv6: false,
-        };
-        let dgram: &dyn ProxyDgram = &direct;
+            connected_peer: None,
+            disconnected: std::sync::atomic::AtomicBool::new(false),
+        });
         let mut buf = [0u8; 64];
-        let (size, _) = tokio::time::timeout(Duration::from_millis(500), dgram.recv_from(&mut buf))
+        let (range, _) = tokio::time::timeout(Duration::from_millis(500), dgram.recv_from(&mut buf))
             .await
             .expect("ProxyDgram::recv_from timed out waiting for follow-up datagram")
             .expect("ProxyDgram::recv_from failed");
         follow_up.await.unwrap();
-        assert_eq!(&buf[..size], b"ok");
+        assert_eq!(&buf[range], b"ok");
+    }
+
+    #[tokio::test]
+    async fn connected_direct_dgram_dissolves_cleanly_for_second_destination() {
+        let peer1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let p1_addr = peer1.local_addr().unwrap();
+        let p2_addr = peer2.local_addr().unwrap();
+
+        let sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        sock.connect(p1_addr).await.unwrap();
+
+        let dgram = ProxyDgram::Direct(DirectUdpDgram {
+            sock,
+            disable_ipv6: true,
+            connected_peer: Some(p1_addr),
+            disconnected: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        // First packet uses connected fast path to peer1
+        dgram.send_to(b"one", &TargetAddr::Ip(p1_addr)).await.unwrap();
+        let mut rx1 = [0u8; 32];
+        let (n1, src1) = peer1.recv_from(&mut rx1).await.unwrap();
+        assert_eq!(&rx1[..n1], b"one");
+        peer1.send_to(b"r1", src1).await.unwrap();
+        let mut buf = [0u8; 64];
+        let (range1, from1) = dgram.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[range1], b"r1");
+        assert_eq!(from1, TargetAddr::Ip(p1_addr));
+
+        // Second packet to peer2 dissolves the UDP association and delivers to peer2
+        dgram.send_to(b"two", &TargetAddr::Ip(p2_addr)).await.unwrap();
+        let mut rx2 = [0u8; 32];
+        let (n2, src2) = peer2.recv_from(&mut rx2).await.unwrap();
+        assert_eq!(&rx2[..n2], b"two");
+        peer2.send_to(b"r2", src2).await.unwrap();
+        let (range2, from2) = dgram.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[range2], b"r2");
+        assert_eq!(from2, TargetAddr::Ip(p2_addr));
+    }
+
+    #[test]
+    fn socks5_udp_codec_round_trips_ipv4_ipv6_and_domain_and_rejects_malformed() {
+        let mut hdr = [0u8; MAX_SOCKS5_UDP_HEADER_LEN];
+
+        // IPv4-mapped IPv6 normalizes to ATYP=1 IPv4
+        let mapped: SocketAddr = "[::ffff:203.0.113.5]:443".parse().unwrap();
+        let len = encode_socks5_udp_header(&TargetAddr::Ip(mapped), &mut hdr).unwrap();
+        assert_eq!(len, 10);
+        let mut pkt = hdr[..len].to_vec();
+        pkt.extend_from_slice(b"quic");
+        let (frag, addr, parsed_len) = parse_socks5_udp_packet(&pkt).unwrap();
+        assert_eq!(frag, 0);
+        assert_eq!(parsed_len, 10);
+        assert_eq!(addr, TargetAddr::Ip("203.0.113.5:443".parse().unwrap()));
+        assert_eq!(&pkt[parsed_len..], b"quic");
+
+        // Native IPv6 -> ATYP=4
+        let v6: SocketAddr = "[2001:db8::1]:8443".parse().unwrap();
+        let len = encode_socks5_udp_header(&TargetAddr::Ip(v6), &mut hdr).unwrap();
+        assert_eq!(len, 22);
+        let (frag, addr, parsed_len) = parse_socks5_udp_packet(&hdr[..len]).unwrap();
+        assert_eq!(frag, 0);
+        assert_eq!(parsed_len, 22);
+        assert_eq!(addr, TargetAddr::Ip(v6));
+
+        // Domain -> ATYP=3
+        let dom = TargetAddr::Domain {
+            name: DomainName::try_from("quic.example.test").unwrap(),
+            port: 443,
+            resolved: None,
+        };
+        let len = encode_socks5_udp_header(&dom, &mut hdr).unwrap();
+        assert_eq!(len, 7 + "quic.example.test".len());
+        let (frag, addr, parsed_len) = parse_socks5_udp_packet(&hdr[..len]).unwrap();
+        assert_eq!(frag, 0);
+        assert_eq!(parsed_len, len);
+        assert_eq!(addr, dom);
+
+        // Non-zero RSV and truncated packets rejected
+        assert!(parse_socks5_udp_packet(&[0, 1, 0, 1, 1, 2, 3, 4, 0, 53]).is_err());
+        assert!(parse_socks5_udp_packet(&[0, 0, 0, 1, 1, 2, 3]).is_err());
+        assert!(parse_socks5_udp_packet(&[0, 0, 0, 9, 1, 2, 3, 4]).is_err());
     }
 }
