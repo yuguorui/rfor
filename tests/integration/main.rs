@@ -119,7 +119,7 @@ fn qemu_all_suites() -> Result<()> {
     let total_start = Instant::now();
     common::ensure_docker_available()?;
     let skip_build = std::env::var("RFOR_SKIP_BUILD").as_deref() == Ok("1");
-    let self_exe = std::env::current_exe().context("failed to resolve integration test binary")?;
+    let self_exe = rfor::executable_path().context("failed to resolve integration test binary")?;
 
     // Phase 1: in-process sequential warmup (zero subprocess Cargo overhead; race-free on clean hosts).
     let _ = common::qemu::ensure_qemu_docker_image()?;

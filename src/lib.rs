@@ -115,6 +115,64 @@ async fn reload_worker(
     }
 }
 
+#[cfg(unix)]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    std::fs::metadata(path)
+        .map(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &std::path::Path) -> bool {
+    path.is_file()
+}
+
+/// Resolve the running executable without relying on `std::env::current_exe()`.
+///
+/// Rust 1.100.1's OpenBSD implementation of `current_exe()` uses
+/// `KERN_PROC_ARGV` and panics when the returned size is not pointer-aligned.
+/// Resolve `argv[0]` directly (with `PATH` lookup for bare command names,
+/// checking executable permissions on Unix) and anchor relative paths to `cwd`.
+pub fn executable_path() -> Option<std::path::PathBuf> {
+    let arg0 = std::env::args_os().next()?;
+    if arg0.is_empty() {
+        return None;
+    }
+
+    let arg0 = std::path::PathBuf::from(arg0);
+    let resolved = if arg0.is_absolute() || arg0.components().count() > 1 {
+        arg0
+    } else {
+        let path = std::env::var_os("PATH")?;
+        std::env::split_paths(&path).find_map(|dir| {
+            let candidate = dir.join(&arg0);
+            is_executable_file(&candidate).then_some(candidate)
+        })?
+    };
+
+    if resolved.is_absolute() {
+        Some(resolved)
+    } else {
+        Some(
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&resolved))
+                .unwrap_or(resolved),
+        )
+    }
+}
+
+fn executable_hash() -> Option<u64> {
+    use std::hash::{Hash, Hasher};
+
+    let exe_path = executable_path()?;
+    let bytes = std::fs::read(exe_path).ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
 pub async fn run_cli_main() -> Result<()> {
     init_logging();
     init_settings()?;
@@ -123,18 +181,11 @@ pub async fn run_cli_main() -> Result<()> {
     #[cfg(not(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd")))]
     tproxy::validate_cli_settings(&settings)?;
 
-    let exe_hash = {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        if let Ok(exe_path) = std::env::current_exe() {
-            if let Ok(bytes) = std::fs::read(&exe_path) {
-                bytes.hash(&mut hasher);
-            }
-        }
-        hasher.finish()
-    };
+    let exe_hash = executable_hash()
+        .map(|hash| format!("{hash:016x}"))
+        .unwrap_or_else(|| "unavailable".to_owned());
     info!(
-        "rfor {} [exe_hash={:016x}], settings:\n{}",
+        "rfor {} [exe_hash={}], settings:\n{}",
         env!("CARGO_PKG_VERSION"),
         exe_hash,
         settings.to_yaml()

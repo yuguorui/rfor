@@ -900,7 +900,7 @@ cp \"$bin\" /tmp/built-test-bin"
             .map(PathBuf::from)
             .unwrap_or_else(|_| root.join("target/release/rfor"));
         let self_test_bin =
-            std::env::current_exe().context("failed to resolve current test binary")?;
+            rfor::executable_path().context("failed to resolve current test binary")?;
 
         if !skip_build || !rfor_bin.is_file() {
             println!("=== Building host release rfor ===");
